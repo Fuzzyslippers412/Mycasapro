@@ -1,47 +1,115 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/auth-context";
 import { SiteShell } from "@/components/site-shell";
-import { apiError, apiFetch, appURL } from "@/lib/api";
+import { apiError, apiFetch } from "@/lib/api";
 import type { ContractorDashboard } from "@/lib/types";
 
 function emptyDashboard(contractorID: string): ContractorDashboard {
   return {
     contractor_user_id: contractorID,
-    summary: { organization_count: 0, available_request_count: 0, active_project_count: 0, pending_quote_count: 0 },
+    summary: { organization_count: 0, available_request_count: 0, active_project_count: 0, completed_project_count: 0, pending_quote_count: 0 },
     organizations: [],
     available_requests: [],
     active_projects: [],
+    project_history: [],
   };
 }
 
 export function ContractorDashboardView() {
   const { user } = useAuth();
+  const searchParams = useSearchParams();
+  const claimToken = searchParams.get("claim") || "";
   const [dashboard, setDashboard] = useState<ContractorDashboard>(() => emptyDashboard(user.id));
   const [loading, setLoading] = useState(true);
   const [savingOrg, setSavingOrg] = useState(false);
-  const [claimingRequestID, setClaimingRequestID] = useState<string | null>(null);
+  const [startingPayments, setStartingPayments] = useState(false);
+  const [providerPaymentsEnabled, setProviderPaymentsEnabled] = useState(false);
+  const [expressingRequestID, setExpressingRequestID] = useState<string | null>(null);
+  const [activeOrganizationID, setActiveOrganizationID] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const handledPaymentReturn = useRef(false);
 
-  async function loadDashboard() {
-    setLoading(true);
-    setError(null);
+  const loadDashboard = useCallback(async (background = false) => {
+    if (!background) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const response = await apiFetch(`/api/v1/contractors/${user.id}/dashboard`);
       if (!response.ok) throw new Error(await apiError(response, "Unable to load the contractor workspace"));
-      setDashboard((await response.json()) as ContractorDashboard);
+      const nextDashboard = (await response.json()) as ContractorDashboard;
+      setDashboard(nextDashboard);
+      setActiveOrganizationID((current) => current || nextDashboard.organizations[0]?.id || "");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to load the contractor workspace");
+      if (!background) setError(err instanceof Error ? err.message : "Unable to load the contractor workspace");
     } finally {
-      setLoading(false);
+      if (!background) setLoading(false);
     }
-  }
+  }, [user.id]);
 
   useEffect(() => {
-    void loadDashboard();
-  }, [user.id]);
+    async function initialize() {
+      let claimError: string | null = null;
+      if (claimToken) {
+        try {
+          const response = await apiFetch(`/api/v1/contractors/${user.id}/invites/${encodeURIComponent(claimToken)}/claim`, { method: "POST" });
+          if (!response.ok) throw new Error(await apiError(response, "Unable to add the awarded project"));
+          const result = (await response.json()) as { organization: { name: string }; project: { title: string } };
+          setNotice(`${result.project.title} was added to ${result.organization.name}.`);
+          window.history.replaceState(null, "", "/contractor");
+        } catch (err) {
+          claimError = err instanceof Error ? err.message : "Unable to add the awarded project";
+        }
+      }
+      await loadDashboard();
+      if (claimError) setError(claimError);
+    }
+    void initialize();
+  }, [claimToken, loadDashboard, user.id]);
+
+  useEffect(() => {
+    void apiFetch("/api/v1/meta")
+      .then(async (response) => response.ok ? response.json() as Promise<{ provider_payments?: boolean }> : null)
+      .then((meta) => setProviderPaymentsEnabled(Boolean(meta?.provider_payments)))
+      .catch(() => setProviderPaymentsEnabled(false));
+  }, []);
+
+  useEffect(() => {
+    const paymentSetup = searchParams.get("payment_setup");
+    const organizationID = searchParams.get("organization_id");
+    if (!paymentSetup || !organizationID || handledPaymentReturn.current) return;
+    handledPaymentReturn.current = true;
+    void (async () => {
+      try {
+        const response = await apiFetch(`/api/v1/contractors/${user.id}/organizations/${encodeURIComponent(organizationID)}/payment-account`);
+        if (!response.ok) throw new Error(await apiError(response, "Unable to confirm payment setup"));
+        const updated = (await response.json()) as ContractorDashboard["organizations"][number];
+        setNotice(updated.payment_ready ? "Online payments are ready." : "Payment setup is saved. Complete any remaining Stripe requirements to accept payments.");
+        await loadDashboard(true);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Unable to confirm payment setup");
+      } finally {
+        window.history.replaceState(null, "", "/contractor");
+      }
+    })();
+  }, [loadDashboard, searchParams, user.id]);
+
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === "visible") void loadDashboard(true);
+    };
+    const interval = window.setInterval(refresh, 15_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [loadDashboard]);
 
   async function handleCreateOrganization(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -57,7 +125,7 @@ export function ContractorDashboardView() {
       });
       if (!response.ok) throw new Error(await apiError(response, "Unable to create this company"));
       form.reset();
-      await loadDashboard();
+      await loadDashboard(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to create this company");
     } finally {
@@ -65,23 +133,41 @@ export function ContractorDashboardView() {
     }
   }
 
-  async function claimRequest(workRequestID: string) {
-    const organization = dashboard.organizations[0];
+  async function expressInterest(workRequestID: string) {
+    const organization = dashboard.organizations.find((item) => item.id === activeOrganizationID) || dashboard.organizations[0];
     if (!organization) return;
-    setClaimingRequestID(workRequestID);
+    setExpressingRequestID(workRequestID);
     setError(null);
     try {
-      const response = await apiFetch(`/api/v1/contractors/${user.id}/organizations/${organization.id}/projects`, {
+      const response = await apiFetch(`/api/v1/contractors/${user.id}/organizations/${organization.id}/opportunities/${workRequestID}/interest`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ work_request_id: workRequestID }),
+        body: JSON.stringify({ message: "Available to review the scope and provide an estimate." }),
       });
-      if (!response.ok) throw new Error(await apiError(response, "Unable to accept this request"));
-      await loadDashboard();
+      if (!response.ok) throw new Error(await apiError(response, "Unable to send your interest"));
+      await loadDashboard(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to accept this request");
+      setError(err instanceof Error ? err.message : "Unable to send your interest");
     } finally {
-      setClaimingRequestID(null);
+      setExpressingRequestID(null);
+    }
+  }
+
+  async function startPaymentSetup(organizationID: string) {
+    setStartingPayments(true);
+    setError(null);
+    try {
+      const response = await apiFetch(`/api/v1/contractors/${user.id}/organizations/${encodeURIComponent(organizationID)}/payment-account/onboarding`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ country: "US" }),
+      });
+      if (!response.ok) throw new Error(await apiError(response, "Unable to start payment setup"));
+      const result = (await response.json()) as { onboarding_url: string };
+      window.location.assign(result.onboarding_url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to start payment setup");
+      setStartingPayments(false);
     }
   }
 
@@ -92,6 +178,7 @@ export function ContractorDashboardView() {
   if (dashboard.organizations.length === 0) {
     return (
       <SiteShell role="contractor" title={`Welcome, ${firstName(user.display_name)}`} description="Set up the company that will own estimates, jobs, and invoices.">
+        {notice ? <div className="page-notice">{notice}</div> : null}
         <section className="onboarding-layout">
           <div className="onboarding-intro">
             <p className="kicker">Professional setup</p>
@@ -110,14 +197,37 @@ export function ContractorDashboardView() {
     );
   }
 
-  const organization = dashboard.organizations[0];
+  const organization = dashboard.organizations.find((item) => item.id === activeOrganizationID) || dashboard.organizations[0];
   return (
     <SiteShell role="contractor" title="Today’s work" description={organization.name}>
+      {notice ? <div className="page-notice">{notice}</div> : null}
       {error ? <div className="form-error page-error" role="alert">{error}<button type="button" onClick={() => void loadDashboard()}>Try again</button></div> : null}
       <section className="operations-strip" id="today">
         <div><span>New requests</span><strong>{dashboard.summary.available_request_count}</strong></div>
         <div><span>Active jobs</span><strong>{dashboard.summary.active_project_count}</strong></div>
         <div><span>Quotes due</span><strong>{dashboard.summary.pending_quote_count}</strong></div>
+		<div><span>Completed</span><strong>{dashboard.summary.completed_project_count}</strong></div>
+      </section>
+
+      {dashboard.organizations.length > 1 ? (
+        <label className="workspace-switcher"><span>Reviewing opportunities as</span><select value={organization.id} onChange={(event) => setActiveOrganizationID(event.target.value)}>{dashboard.organizations.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+      ) : null}
+
+      <section className="section-card payment-readiness-card" aria-labelledby="payment-readiness-title">
+        <div className="section-heading-row">
+          <div><p className="kicker">Payments</p><h2 id="payment-readiness-title">Get paid through your workspace</h2></div>
+          <span className={`status-badge ${organization.payment_ready ? "status-completed" : "status-draft"}`}>{organization.payment_ready ? "Ready" : "Setup required"}</span>
+        </div>
+        {organization.payment_ready ? (
+          <p>{organization.name} can receive provider-confirmed online payments. MyCasaPro will only mark an invoice paid after the payment provider confirms settlement.</p>
+        ) : providerPaymentsEnabled ? (
+          <div className="payment-readiness-actions">
+            <p>Connect a Stripe payout account before homeowners can pay invoices online. Stripe collects bank and identity details on its secure onboarding page.</p>
+            <button className="primary-button" type="button" disabled={startingPayments} onClick={() => void startPaymentSetup(organization.id)}>{startingPayments ? "Opening secure setup..." : organization.payment_provider ? "Continue payment setup" : "Set up online payments"}</button>
+          </div>
+        ) : (
+          <p>Online payments are disabled on this installation. Manual payment records remain available for money moved outside MyCasaPro.</p>
+        )}
       </section>
 
       <section className="contractor-grid">
@@ -132,8 +242,8 @@ export function ContractorDashboardView() {
                   <div className="job-card-head"><div><span className={`urgency-tag urgency-${item.work_request.urgency}`}>{item.work_request.urgency}</span><h3>{item.work_request.title}</h3></div><span className="job-location">{item.property.city}, {item.property.region}</span></div>
                   <p>{item.work_request.description}</p>
                   <div className="job-meta"><span>{item.property.label}</span><span>{item.work_request.area}</span><span>{item.work_request.category}</span></div>
-                  {item.work_request.attachments?.length ? <div className="job-evidence" aria-label="Homeowner attachments"><strong>Homeowner evidence</strong><div className="attachment-links">{item.work_request.attachments.map((attachment) => <a key={attachment.id} href={`${appURL}/api/v1/contractors/${user.id}/work-requests/${item.work_request.id}/attachments/${attachment.id}`} target="_blank" rel="noreferrer">{attachment.content_type.startsWith("image/") ? "Photo" : "PDF"}: {attachment.file_name}</a>)}</div></div> : null}
-                  <button className="secondary-button" type="button" onClick={() => void claimRequest(item.work_request.id)} disabled={claimingRequestID === item.work_request.id}>{claimingRequestID === item.work_request.id ? "Accepting..." : "Accept into jobs"}</button>
+                  <p className="opportunity-privacy-note">The exact address and homeowner files stay private until the homeowner awards the job.</p>
+                  {item.interests.find((interest) => interest.contractor_org_id === organization.id) ? <div className="interest-confirmation"><strong>Interest sent</strong><span>The homeowner can now review {organization.name}.</span></div> : <button className="secondary-button" type="button" onClick={() => void expressInterest(item.work_request.id)} disabled={expressingRequestID === item.work_request.id}>{expressingRequestID === item.work_request.id ? "Sending interest..." : "Express interest"}</button>}
                 </article>
               ))}
             </div>
@@ -154,6 +264,19 @@ export function ContractorDashboardView() {
             </div>
           )}
         </section>
+
+		{dashboard.project_history.length > 0 ? (
+		  <section className="section-card" id="history">
+		    <div className="section-heading-row"><div><p className="kicker">History</p><h2>Completed jobs</h2></div><span className="section-count">{dashboard.summary.completed_project_count}</span></div>
+		    <div className="repair-list">
+		      {dashboard.project_history.map((item) => (
+		        <Link className="repair-row" href={`/contractor/projects/${item.project.id}`} key={item.project.id}>
+		          <span className="repair-marker" data-tone="complete" /><span className="repair-copy"><strong>{item.project.title}</strong><small>{item.property.label} · {item.property.city}</small></span><span className={`status-badge status-${item.project.status}`}>{item.project.status.replaceAll("_", " ")}</span><span className="row-arrow">→</span>
+		        </Link>
+		      ))}
+		    </div>
+		  </section>
+		) : null}
       </section>
     </SiteShell>
   );

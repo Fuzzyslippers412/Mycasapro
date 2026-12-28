@@ -30,15 +30,30 @@ export type WorkRequest = {
   description: string;
   preferred_timing?: string;
   status: string;
+  visibility: "private" | "invite_only" | "qualified_marketplace" | "awarded" | "closed";
   attachments: Attachment[];
   guest_estimate_count: number;
+  interest_count: number;
   created_at: string;
+};
+
+export type OpportunityInterest = {
+  id: string;
+  work_request_id: string;
+  contractor_org_id: string;
+  organization_name: string;
+  message?: string;
+  status: "interested" | "awarded" | "lost" | "withdrawn";
+  created_at: string;
+  updated_at: string;
 };
 
 export type Attachment = {
   id: string;
-  work_request_id: string;
-  uploaded_by_user_id: string;
+  work_request_id?: string;
+  project_id?: string;
+  completion_claim_id?: string;
+  uploaded_by_user_id?: string;
   file_name: string;
   content_type: string;
   size_bytes: number;
@@ -78,17 +93,39 @@ export type GuestEstimate = {
   notes?: string;
   available_timing?: string;
   total_amount_cents: number;
+  status: "submitted" | "approved" | "rejected";
+  decision_note?: string;
+  awarded_project_id?: string;
   line_items: GuestEstimateLineItem[];
   created_at: string;
+  decided_at?: string;
 };
 
 export type PublicInviteTask = {
   invite: Pick<WorkRequestInvite, "id" | "expires_at" | "created_at">;
-  property: Pick<Property, "label" | "city" | "region" | "country_code">;
+  property: Pick<Property, "label" | "city" | "region" | "country_code"> &
+    Partial<Pick<Property, "address_line_1" | "address_line_2" | "postal_code">>;
   work_request: Pick<
     WorkRequest,
-    "id" | "title" | "category" | "area" | "urgency" | "description" | "preferred_timing" | "created_at"
+    "id" | "title" | "category" | "area" | "urgency" | "description" | "preferred_timing" | "status" | "created_at"
   > & { attachments: Attachment[] };
+  response?: GuestEstimate;
+  project?: Project;
+  appointments?: Appointment[];
+  messages?: Array<Pick<ProjectMessage, "id" | "author_role" | "author_label" | "body" | "created_at">>;
+  work_updates?: Array<Pick<ProjectWorkUpdate, "id" | "kind" | "summary" | "created_at">>;
+  change_orders?: Array<
+    Pick<ChangeOrder, "id" | "summary" | "reason" | "total_delta_cents" | "status" | "decision_note" | "created_at" | "updated_at" | "decided_at"> & {
+      line_items: Array<Pick<ChangeOrderLineItem, "id" | "label" | "amount_cents" | "position">>;
+    }
+  >;
+  warranties?: Array<Pick<ProjectWarranty, "id" | "title" | "terms" | "starts_at" | "expires_at" | "created_at">>;
+  completion_claims?: Array<
+    Pick<ProjectCompletionClaim, "id" | "summary" | "status" | "decision_note" | "created_at" | "updated_at" | "decided_at"> & {
+      evidence_count: number;
+      attachments: Array<Pick<Attachment, "id" | "file_name" | "content_type" | "size_bytes" | "sha256" | "created_at"> & { content_path: string }>;
+    }
+  >;
 };
 
 export type HomeownerDashboard = {
@@ -99,18 +136,26 @@ export type HomeownerDashboard = {
     pending_approval_count: number;
     scheduled_visit_count: number;
     active_project_count: number;
+    completed_project_count: number;
     outstanding_invoice_count: number;
     requests_by_status: Record<string, number>;
   };
   properties: Property[];
   work_requests: WorkRequest[];
   active_projects: ProjectWorkspaceItem[];
+  project_history: ProjectWorkspaceItem[];
 };
 
 export type Organization = {
   id: string;
   name: string;
   kind: string;
+  payment_provider?: string;
+  payment_details_submitted: boolean;
+  payment_charges_enabled: boolean;
+  payment_payouts_enabled: boolean;
+  payment_ready: boolean;
+  payment_account_updated_at?: string;
   created_at: string;
 };
 
@@ -122,12 +167,22 @@ export type Project = {
   title: string;
   status: string;
   created_at: string;
+  started_at?: string;
 };
 
 export type ProjectWorkspaceItem = {
   project: Project;
   property: Property;
   work_request?: WorkRequest;
+};
+
+export type ProjectWorkUpdate = {
+  id: string;
+  project_id: string;
+  contractor_org_id: string;
+  kind: "progress" | "blocked" | "resumed";
+  summary: string;
+  created_at: string;
 };
 
 export type EstimateLineItem = {
@@ -153,6 +208,29 @@ export type Estimate = {
   decided_at?: string;
 };
 
+export type ChangeOrderLineItem = {
+  id: string;
+  change_order_id: string;
+  label: string;
+  amount_cents: number;
+  position: number;
+};
+
+export type ChangeOrder = {
+  id: string;
+  project_id: string;
+  contractor_org_id: string;
+  summary: string;
+  reason: string;
+  total_delta_cents: number;
+  status: "proposed" | "approved" | "rejected";
+  decision_note?: string;
+  line_items: ChangeOrderLineItem[];
+  created_at: string;
+  updated_at: string;
+  decided_at?: string;
+};
+
 export type Appointment = {
   id: string;
   project_id: string;
@@ -162,7 +240,12 @@ export type Appointment = {
   starts_at: string;
   ends_at: string;
   status: string;
+  decision_note?: string;
+  cancellation_note?: string;
   created_at: string;
+  updated_at: string;
+  decided_at?: string;
+  cancelled_at?: string;
 };
 
 export type Payment = {
@@ -170,9 +253,38 @@ export type Payment = {
   invoice_id: string;
   payer_user_id: string;
   amount_cents: number;
+  source: "manual" | "stripe";
+  method: "cash" | "check" | "bank_transfer" | "card" | "other";
+  reference?: string;
+  provider_payment_id?: string;
   note?: string;
   paid_at: string;
   created_at: string;
+};
+
+export type PaymentAttempt = {
+  id: string;
+  invoice_id: string;
+  project_id: string;
+  homeowner_user_id: string;
+  contractor_org_id: string;
+  provider: "stripe";
+  amount_cents: number;
+  currency: string;
+  status: "pending" | "succeeded" | "failed" | "canceled";
+  checkout_url?: string;
+  checkout_expires_at?: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type InvoiceAllocation = {
+  id: string;
+  invoice_id: string;
+  source_type: "estimate" | "change_order" | "legacy";
+  source_id: string;
+  source_label: string;
+  amount_cents: number;
 };
 
 export type Invoice = {
@@ -186,6 +298,7 @@ export type Invoice = {
   outstanding_amount_cents: number;
   status: string;
   due_at: string;
+  allocations: InvoiceAllocation[];
   payments: Payment[];
   created_at: string;
   updated_at: string;
@@ -196,10 +309,35 @@ export type Invoice = {
 export type ProjectMessage = {
   id: string;
   project_id: string;
-  author_user_id: string;
+  author_user_id?: string;
+  author_label?: string;
   author_role: string;
   visibility: string;
   body: string;
+  created_at: string;
+};
+
+export type ProjectCompletionClaim = {
+  id: string;
+  project_id: string;
+  contractor_org_id: string;
+  summary: string;
+  status: "submitted" | "accepted" | "rejected";
+  decision_note?: string;
+  created_at: string;
+  updated_at: string;
+  decided_at?: string;
+  attachments: Attachment[];
+};
+
+export type ProjectWarranty = {
+  id: string;
+  project_id: string;
+  contractor_org_id: string;
+  title: string;
+  terms: string;
+  starts_at: string;
+  expires_at?: string;
   created_at: string;
 };
 
@@ -209,14 +347,17 @@ export type ContractorDashboard = {
     organization_count: number;
     available_request_count: number;
     active_project_count: number;
+    completed_project_count: number;
     pending_quote_count: number;
   };
   organizations: Organization[];
   available_requests: Array<{
     work_request: WorkRequest;
-    property: Property;
+    property: Pick<Property, "label" | "city" | "region" | "country_code">;
+    interests: OpportunityInterest[];
   }>;
   active_projects: ProjectWorkspaceItem[];
+  project_history: ProjectWorkspaceItem[];
 };
 
 export type ProjectDetail = {
@@ -226,6 +367,10 @@ export type ProjectDetail = {
   appointments: Appointment[];
   invoices: Invoice[];
   messages: ProjectMessage[];
+  completion_claims: ProjectCompletionClaim[];
+  work_updates: ProjectWorkUpdate[];
+  change_orders: ChangeOrder[];
+  warranties: ProjectWarranty[];
   timeline: Array<{
     id: string;
     event_type: string;
