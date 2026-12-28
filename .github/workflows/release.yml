@@ -33,6 +33,8 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
         working-directory: web
+      - run: npm audit --omit=dev --audit-level=high
+        working-directory: web
       - run: npm run check
         working-directory: web
       - run: npm run build

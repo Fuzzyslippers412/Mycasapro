@@ -1,8 +1,21 @@
-.PHONY: test test-app test-cli test-web build build-app build-cli build-web run-db stop-db run-app run-app-memory run-web local-up local-down
+.PHONY: setup ensure-web-deps verify test test-app test-cli test-web build build-app build-cli build-web run-db stop-db run-app run-app-memory run-web local-up local-down
 
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 
+setup:
+	cd "$(ROOT)/app" && go mod download
+	cd "$(ROOT)/cli" && go mod download
+	$(MAKE) ensure-web-deps
+
+ensure-web-deps:
+	@if [ ! -d "$(ROOT)/web/node_modules" ]; then \
+		echo "web dependencies not found; running npm ci"; \
+		cd "$(ROOT)/web" && npm ci; \
+	fi
+
 test: test-app test-cli test-web
+
+verify: test build
 
 test-app:
 	cd "$(ROOT)/app" && go test ./...
@@ -11,6 +24,7 @@ test-cli:
 	cd "$(ROOT)/cli" && go test ./...
 
 test-web:
+	$(MAKE) ensure-web-deps
 	cd "$(ROOT)/web" && npm run check
 
 build: build-app build-cli build-web
@@ -24,6 +38,7 @@ build-cli:
 	cd "$(ROOT)/cli" && go build -o "$(ROOT)/bin/mycasapro" ./cmd/mycasapro
 
 build-web:
+	$(MAKE) ensure-web-deps
 	cd "$(ROOT)/web" && npm run build
 
 run-db:
@@ -39,6 +54,7 @@ run-app-memory:
 	APP_ADDR=:8081 APP_WEB_URL=http://localhost:3000 APP_STORE_BACKEND=memory go run "$(ROOT)/app/cmd/server"
 
 run-web:
+	$(MAKE) ensure-web-deps
 	cd "$(ROOT)/web" && npm run dev
 
 local-up:
