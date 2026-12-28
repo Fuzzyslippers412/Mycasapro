@@ -95,3 +95,25 @@ jobs:
         working-directory: web
       - run: npm run build
         working-directory: web
+
+  journeys:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.sum
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: go build ./...
+        working-directory: app
+      - run: npm ci
+        working-directory: web
+      # Uses the Chrome that is already on the runner.
+      - run: npm run test:e2e
+        working-directory: web

@@ -9,7 +9,7 @@ MyCasaPro gives homeowners and contractors one clear record for repair work—fr
 - secure account registration and sign-in
 - private property records
 - repair requests with photos and PDFs
-- private-by-default request visibility with an explicit qualified-contractor marketplace option
+- private repair requests, shared only through invitations the homeowner sends
 - review and award controls; only the chosen company receives the exact address and files
 - expiring, revocable links for contractors who are not registered
 - phone-ready text invitations that open the homeowner's messaging app with the private job link prepared
@@ -20,10 +20,9 @@ MyCasaPro gives homeowners and contractors one clear record for repair work—fr
 ### Contractors
 
 - contractor accounts and organizations
-- redacted qualified-opportunity inboxes with approximate location only
 - contractor interest followed by homeowner-controlled project awards
 - estimate, scheduling, work-start, progress, blocker recovery, change-order, completion handoff, warranty, message, and invoice workflows
-- optional Stripe Connect onboarding, exact-balance hosted checkout, and signed-webhook settlement with replay protection
+- Stripe Connect code, off by default and not ready for live use: onboarding, exact-balance hosted checkout, and signed-webhook settlement with replay protection
 - no-account estimate submission through a private homeowner invitation
 - decision status through the same private link, without requiring an account
 - no-account project messages, visit proposals, cancellation, and rescheduling after the homeowner awards the job
@@ -31,7 +30,7 @@ MyCasaPro gives homeowners and contractors one clear record for repair work—fr
 - no-account warranty recording after homeowner acceptance through the selected contractor link
 - no-account progress reporting and blocker recovery through the selected contractor link
 - no-account change-order proposals through the selected contractor link, with homeowner approval required before final completion
-- optional contractor account claim after approval, preserving the accepted project and estimate
+- optional contractor account claim after approval, confirmed through the email on the estimate, preserving the accepted project and estimate
 - automatically refreshed dashboards and project records so decisions and messages appear without reloading the page
 
 ## Technology
@@ -132,9 +131,9 @@ MYCASAPRO_SMOKE_BUILD=1 sh infra/smoke-test.sh
 
 ## Invitation security
 
-Contractor share links use 256-bit random tokens. Only SHA-256 token hashes are stored. Public task views omit street addresses and homeowner identifiers, attachment access remains token-scoped, and request logs redact tokens. Estimate invitations expire after seven days unless revoked earlier. Approving a guest estimate creates the project and approved scope atomically, extends only the selected contractor's project link for 90 days, and revokes competing links. The selected contractor can later sign in and claim that external project; the first successful claim binds the project to one contractor workspace and blocks later claims. Email invitations are committed to a database outbox with the link, then delivered asynchronously with bounded retries so a temporary mail-provider outage cannot lose the invitation.
+Contractor share links use 256-bit random tokens. Only SHA-256 token hashes are stored. Before award, public task views omit the street address, home name, homeowner identifiers, and original file names; location data is removed from photos, and HEIC and PDF files are held back; attachment access remains token-scoped, and request logs redact tokens. Estimate invitations expire after seven days unless revoked earlier. Approving a guest estimate creates the project and approved scope atomically, extends only the selected contractor's project link for 90 days, and revokes competing links. The selected contractor can later add that project to an account. MyCasaPro emails a one-time link to the address on the estimate, the same account must open it within 24 hours, and the private project link then stops working. An installation without email cannot offer this, so the contractor keeps using the private link. Email invitations are committed to a database outbox with the link, then delivered asynchronously with bounded retries so a temporary mail-provider outage cannot lose the invitation.
 
-Marketplace requests are private unless the homeowner explicitly publishes them. Pre-award opportunities contain only the task, urgency, timing, and approximate property location. Contractors can express interest but cannot assign work to themselves. The homeowner award is the only operation that creates a project, releases the exact address and request attachments to the selected organization, and closes competing interests.
+Open requests to contractor accounts are switched off in the API until trade, service area, and credentials can be checked. Contractors cannot assign work to themselves. The homeowner award is the only operation that creates a project, releases the exact address and request attachments to the selected organization, and closes competing interests.
 
 Contractors propose visit windows from the shared project. A proposal does not become a scheduled visit until the homeowner confirms it. Either side can cancel a confirmed visit with a recorded reason, after which the contractor can propose a replacement time. The selected guest contractor can also exchange shared project messages through the private link without creating an account. Decisions, messages, and cancellations remain with the project, and only confirmed future visits count as scheduled work on the homeowner dashboard.
 
@@ -148,7 +147,7 @@ Invoices cannot be entered as unexplained totals. The contractor allocates every
 
 When provider checkout is disabled, the homeowner can record an external payment as a receipt entry. The entry requires a payment method and can retain a bank, check, card, cash, or other receipt reference. The interface states that this action records money moved elsewhere; it does not claim that MyCasaPro transferred funds or provider-verified the payment.
 
-An installation may set `APP_PAYMENTS_PROVIDER=stripe` with a Stripe secret key and webhook signing secret. Contractors can create or resume Stripe-hosted Connect onboarding from their dashboard. MyCasaPro stores only the connected-account identifier and capability state; bank and identity details remain with Stripe, secret keys never enter the browser, retries reuse stable idempotency keys, and an organization cannot be silently relinked to a different provider account.
+Keep Stripe disabled for live use until late payments, refunds, and disputes are handled. For testing, an installation may set `APP_PAYMENTS_PROVIDER=stripe` with a Stripe secret key and webhook signing secret. Contractors can create or resume Stripe-hosted Connect onboarding from their dashboard. MyCasaPro stores only the connected-account identifier and capability state; bank and identity details remain with Stripe, secret keys never enter the browser, retries reuse stable idempotency keys, and an organization cannot be silently relinked to a different provider account.
 
 After a contractor is payment-ready, a homeowner can open Stripe-hosted checkout for exactly the invoice's current outstanding balance. Checkout sends funds to the selected contractor's connected account. The browser return URL is informational only: an invoice becomes paid only after `/api/v1/webhooks/stripe` verifies Stripe's signature, matches immutable attempt metadata, confirms the exact amount and currency, and records the provider payment identifier in one database transaction. Duplicate events and duplicate payment identifiers cannot create a second receipt. Manual receipt entry is blocked while an online checkout is active so two payment paths cannot race against one balance. Configure Stripe to send `payment_intent.succeeded` to `https://YOUR-MYCASAPRO-HOST/api/v1/webhooks/stripe`; the endpoint must be publicly reachable for live settlement.
 

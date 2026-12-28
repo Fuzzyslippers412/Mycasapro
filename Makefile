@@ -30,6 +30,10 @@ test-web:
 	$(MAKE) ensure-web-deps
 	cd "$(ROOT)/web" && npm run check
 
+test-e2e:
+	$(MAKE) ensure-web-deps
+	cd "$(ROOT)/web" && npm run test:e2e
+
 build: build-app build-cli build-web
 
 build-app:

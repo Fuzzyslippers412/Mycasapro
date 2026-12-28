@@ -25,3 +25,7 @@
 .DS_Store
 .idea/
 .vscode/
+
+# Browser test output
+/web/test-results/
+/web/playwright-report/

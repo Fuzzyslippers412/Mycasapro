@@ -8,6 +8,7 @@ const internalAPIURL = process.env.MYCASAPRO_INTERNAL_API_URL || "http://localho
 const nextConfig: NextConfig = {
   output: "standalone",
   reactStrictMode: true,
+  agentRules: false,
   experimental: {
     useTypeScriptCli: true,
   },
