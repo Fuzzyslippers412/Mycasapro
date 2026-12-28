@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useState, useRef } from "react";
 import { useAuth } from "@/components/auth-context";
 import { EmptyState } from "@/components/empty-state";
 import { Panel } from "@/components/panel";
 import { apiFetch, appURL } from "@/lib/api";
+import { parseMoneyToCents, pricedItems } from "@/lib/money";
 import type { Estimate, Invoice, PaymentAttempt, ProjectDetail, ProjectMessage } from "@/lib/types";
 
 type Props = {
@@ -41,20 +42,6 @@ function validateCompletionEvidence(files: File[], existingCount = 0, requireSel
     return `${invalidFile.name} must be a JPEG, PNG, WebP, HEIC, or PDF no larger than 10 MB.`;
   }
   return null;
-}
-
-function moneyInputToCents(value: FormDataEntryValue | null) {
-  const raw = typeof value === "string" ? value.trim() : "";
-  if (raw === "") {
-    return 0;
-  }
-
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed < 0) {
-    return Number.NaN;
-  }
-
-  return Math.round(parsed * 100);
 }
 
 function datetimeLocalToISOString(value: FormDataEntryValue | null) {
@@ -180,7 +167,6 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
   const [completionDecisionNotes, setCompletionDecisionNotes] = useState<Record<string, string>>({});
   const [payingInvoiceID, setPayingInvoiceID] = useState<string | null>(null);
   const [payingOnlineInvoiceID, setPayingOnlineInvoiceID] = useState<string | null>(null);
-  const [providerPaymentsEnabled, setProviderPaymentsEnabled] = useState(false);
   const [paymentNotice, setPaymentNotice] = useState<string | null>(null);
   const [decisioningEstimateID, setDecisioningEstimateID] = useState<string | null>(null);
   const [decisioningChangeOrderID, setDecisioningChangeOrderID] = useState<string | null>(null);
@@ -190,6 +176,11 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
   const [appointmentDecisionNotes, setAppointmentDecisionNotes] = useState<Record<string, string>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const actionErrorRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (actionError) actionErrorRef.current?.scrollIntoView({ block: "center" });
+  }, [actionError]);
 
   const viewerID = user.id;
   const endpoint =
@@ -232,14 +223,6 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
       document.removeEventListener("visibilitychange", refresh);
     };
   }, [loadProject]);
-
-  useEffect(() => {
-    if (role !== "homeowner") return;
-    void apiFetch("/api/v1/meta")
-      .then(async (response) => response.ok ? response.json() as Promise<{ provider_payments?: boolean }> : null)
-      .then((meta) => setProviderPaymentsEnabled(Boolean(meta?.provider_payments)))
-      .catch(() => setProviderPaymentsEnabled(false));
-  }, [role]);
 
   useEffect(() => {
     if (role !== "homeowner") return;
@@ -312,30 +295,14 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
 
     const form = event.currentTarget;
     const formData = new FormData(form);
-    const laborCents = moneyInputToCents(formData.get("labor_amount"));
-    const materialsCents = moneyInputToCents(formData.get("materials_amount"));
-    const additionalCents = moneyInputToCents(formData.get("additional_amount"));
-    const depositCents = moneyInputToCents(formData.get("deposit_amount"));
-    const additionalLabel = String(formData.get("additional_label") || "").trim();
-
-    if ([laborCents, materialsCents, additionalCents, depositCents].some((value) => Number.isNaN(value))) {
-      setActionError("Money fields must contain valid positive numbers.");
-      return;
-    }
-
-    if (additionalLabel && additionalCents <= 0) {
-      setActionError("If you add an extra line item label, give it a dollar amount too.");
-      return;
-    }
-
-    const lineItems = [
-      laborCents > 0 ? { label: "Labor", amount_cents: laborCents } : null,
-      materialsCents > 0 ? { label: "Materials", amount_cents: materialsCents } : null,
-      additionalLabel && additionalCents > 0 ? { label: additionalLabel, amount_cents: additionalCents } : null,
-    ].filter((item): item is { label: string; amount_cents: number } => item !== null);
-
-    if (lineItems.length === 0) {
-      setActionError("Add at least one priced line item before sending the estimate.");
+    const depositCents = parseMoneyToCents(formData.get("deposit_amount"));
+    const { items: lineItems, error: priceError } = pricedItems([
+      { label: "Labor", amount: formData.get("labor_amount") },
+      { label: "Materials", amount: formData.get("materials_amount") },
+      { label: String(formData.get("additional_label") || ""), amount: formData.get("additional_amount") },
+    ]);
+    if (priceError || Number.isNaN(depositCents)) {
+      setActionError(priceError || "The deposit is not a clear amount. Use a format like 1,200 or 1200.50.");
       return;
     }
 
@@ -402,25 +369,13 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
     if (!project || role !== "contractor") return;
     const form = event.currentTarget;
     const formData = new FormData(form);
-    const laborCents = moneyInputToCents(formData.get("change_labor_amount"));
-    const materialsCents = moneyInputToCents(formData.get("change_materials_amount"));
-    const additionalCents = moneyInputToCents(formData.get("change_additional_amount"));
-    const additionalLabel = String(formData.get("change_additional_label") || "").trim();
-    if ([laborCents, materialsCents, additionalCents].some((value) => Number.isNaN(value))) {
-      setActionError("Change-order amounts must be valid positive numbers.");
-      return;
-    }
-    if (additionalLabel && additionalCents <= 0) {
-      setActionError("Give the additional change-order item a dollar amount.");
-      return;
-    }
-    const lineItems = [
-      laborCents > 0 ? { label: "Additional labor", amount_cents: laborCents } : null,
-      materialsCents > 0 ? { label: "Additional materials", amount_cents: materialsCents } : null,
-      additionalLabel && additionalCents > 0 ? { label: additionalLabel, amount_cents: additionalCents } : null,
-    ].filter((item): item is { label: string; amount_cents: number } => item !== null);
-    if (!lineItems.length) {
-      setActionError("Add at least one priced item to the change order.");
+    const { items: lineItems, error: priceError } = pricedItems([
+      { label: "Additional labor", amount: formData.get("change_labor_amount") },
+      { label: "Additional materials", amount: formData.get("change_materials_amount") },
+      { label: String(formData.get("change_additional_label") || ""), amount: formData.get("change_additional_amount") },
+    ]);
+    if (priceError) {
+      setActionError(priceError);
       return;
     }
     setSavingChangeOrder(true);
@@ -612,8 +567,12 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
 		const allocations = approvedInvoiceSources(project).map((source) => ({
 			source_type: source.type,
 			source_id: source.id,
-			amount_cents: moneyInputToCents(formData.get(`allocation:${source.type}:${source.id}`)),
-		})).filter((allocation) => allocation.amount_cents > 0);
+			amount_cents: parseMoneyToCents(formData.get(`allocation:${source.type}:${source.id}`)),
+		})).filter((allocation) => allocation.amount_cents !== 0);
+		if (allocations.some((allocation) => Number.isNaN(allocation.amount_cents))) {
+			setActionError("An invoice amount is not clear. Use a format like 1,200 or 1200.50.");
+			return;
+		}
 		const amountCents = allocations.reduce((sum, allocation) => sum + allocation.amount_cents, 0);
 
 		if (allocations.length === 0 || amountCents <= 0) {
@@ -663,7 +622,7 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
 
     const form = event.currentTarget;
     const formData = new FormData(form);
-    const amountCents = moneyInputToCents(formData.get("amount"));
+    const amountCents = parseMoneyToCents(formData.get("amount"));
 
     if (Number.isNaN(amountCents) || amountCents <= 0) {
       setActionError("Payment amount must be a valid positive number.");
@@ -976,13 +935,14 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
 	const pendingCompletionClaim = completionClaims.find((claim) => claim.status === "submitted") || null;
 	const invoiceSources = approvedInvoiceSources(project);
 	const remainingApprovedScope = Math.max(0, approvedScopeValue(project) - project.invoices.reduce((sum, invoice) => sum + invoice.amount_cents, 0));
-	const canStartWork = role === "contractor" && ["approved", "scheduled"].includes(project.item.project.status);
+	const canSendEstimate = ["draft", "approved", "scheduled"].includes(project.item.project.status);
+	const canStartWork = role === "contractor" && project.estimates.some((estimate) => estimate.status === "approved") && ["approved", "scheduled"].includes(project.item.project.status);
 	const canSubmitCompletion = project.item.project.status === "in_progress" && !pendingChangeOrder;
 	const canProposeChangeOrder = role === "contractor" && ["approved", "scheduled", "in_progress", "blocked"].includes(project.item.project.status);
 
   return (
     <div className="dashboard-stack">
-      {actionError ? <div className="error-banner">Action issue: {actionError}</div> : null}
+      {actionError ? <div className="error-banner" role="alert" ref={actionErrorRef}>{actionError}</div> : null}
       {paymentNotice ? <div className="form-notice" role="status"><span>{paymentNotice}</span><button type="button" onClick={() => setPaymentNotice(null)}>Dismiss</button></div> : null}
 
       <Panel
@@ -1026,7 +986,7 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
           </p>
         </Panel>
 
-        <Panel title="Paid to date" description="Everything already recorded against this project.">
+        <Panel title="Paid to date" description="Payments recorded by the homeowner or confirmed online.">
           <p className="metric-value">{formatMoney(paidToDate)}</p>
           <p className="metric-caption">
             {project.invoices.length > 0 ? `${project.invoices.length} invoice(s) issued so far` : "No billing activity yet."}
@@ -1146,7 +1106,7 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
                 <article className="mini-card" key={estimate.id}>
                   <div className="mini-card-topline">
                     <h3>{estimate.summary}</h3>
-                    <span className={`status-pill status-${estimate.status}`}>{estimate.status}</span>
+                    <span className={`status-pill status-${estimate.status}`}>{estimate.status === "superseded" ? "replaced" : estimate.status}</span>
                   </div>
                   <p>
                     Total {formatMoney(estimate.total_amount_cents)}
@@ -1193,22 +1153,22 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
 
         {role === "contractor" ? (
           <Panel title="Send estimate" description="Give the homeowner a clean, structured price they can act on immediately.">
-            <form className="stack-form" onSubmit={handleCreateEstimate}>
+            {!canSendEstimate ? <EmptyState title="Work has started" body="Use a change order to price added work." /> : <form className="stack-form" onSubmit={handleCreateEstimate}>
               <input name="summary" placeholder="Estimate summary" required />
               <div className="compact-grid">
-                <input name="labor_amount" type="number" min="0" step="0.01" placeholder="Labor ($)" />
-                <input name="materials_amount" type="number" min="0" step="0.01" placeholder="Materials ($)" />
+                <input name="labor_amount" inputMode="decimal" placeholder="Labor ($)" />
+                <input name="materials_amount" inputMode="decimal" placeholder="Materials ($)" />
               </div>
               <div className="compact-grid">
                 <input name="additional_label" placeholder="Optional extra item label" />
-                <input name="additional_amount" type="number" min="0" step="0.01" placeholder="Optional extra ($)" />
+                <input name="additional_amount" inputMode="decimal" placeholder="Optional extra ($)" />
               </div>
-              <input name="deposit_amount" type="number" min="0" step="0.01" placeholder="Deposit requested ($)" />
+              <input name="deposit_amount" inputMode="decimal" placeholder="Deposit requested ($)" />
               <textarea name="notes" rows={5} placeholder="Scope notes, exclusions, or schedule assumptions" />
               <button className="button button-primary" type="submit" disabled={savingEstimate}>
                 {savingEstimate ? "Sending estimate..." : "Send estimate"}
               </button>
-            </form>
+            </form>}
           </Panel>
         ) : (
           <Panel
@@ -1224,8 +1184,8 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
                     {formatMoney(pendingEstimate.total_amount_cents)}.
                   </p>
                   <p>
-                    Approval keeps the project moving. Declining it sends the contractor back for a revision without
-                    losing the full project history.
+                    Approving it replaces any other estimate on this project. Declining it keeps the history and lets the
+                    contractor send a revision.
                   </p>
                 </article>
               </div>
@@ -1300,12 +1260,12 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
                 <input name="change_summary" placeholder="Added work summary" maxLength={300} required />
                 <textarea name="change_reason" rows={4} maxLength={5000} placeholder="What changed, why it was not part of the original scope, and what happens if it is declined" required />
                 <div className="compact-grid">
-                  <input name="change_labor_amount" type="number" min="0" step="0.01" placeholder="Additional labor ($)" />
-                  <input name="change_materials_amount" type="number" min="0" step="0.01" placeholder="Additional materials ($)" />
+                  <input name="change_labor_amount" inputMode="decimal" placeholder="Additional labor ($)" />
+                  <input name="change_materials_amount" inputMode="decimal" placeholder="Additional materials ($)" />
                 </div>
                 <div className="compact-grid">
                   <input name="change_additional_label" placeholder="Optional added item" />
-                  <input name="change_additional_amount" type="number" min="0" step="0.01" placeholder="Optional amount ($)" />
+                  <input name="change_additional_amount" inputMode="decimal" placeholder="Optional amount ($)" />
                 </div>
                 <button className="button button-primary" type="submit" disabled={savingChangeOrder}>
                   {savingChangeOrder ? "Sending change order..." : "Send change order"}
@@ -1639,7 +1599,7 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
                             <strong>{formatMoney(payment.amount_cents)}</strong>
                             <span>{formatTimestamp(payment.paid_at)}</span>
                           </div>
-										<p className="metric-caption">{payment.source === "stripe" ? "Provider verified" : `Recorded ${payment.method.replaceAll("_", " ")}`}{payment.reference ? ` · Ref ${payment.reference}` : ""}</p>
+										<p className="metric-caption">{payment.source === "stripe" ? "Paid online, confirmed by Stripe" : `Recorded by homeowner · ${payment.method.replaceAll("_", " ")}`}{payment.reference ? ` · Ref ${payment.reference}` : ""}</p>
                           {payment.note ? <p>{payment.note}</p> : null}
                         </article>
                       ))}
@@ -1650,7 +1610,7 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
 
                   {role === "homeowner" && invoice.outstanding_amount_cents > 0 ? (
                     <div className="invoice-payment-actions">
-                      {providerPaymentsEnabled ? (
+                      {project.online_payment_ready ? (
                         <div className="online-payment-action">
                           <button className="button button-primary" type="button" disabled={payingOnlineInvoiceID === invoice.id} onClick={() => void handleOnlineInvoicePayment(invoice.id)}>
                             {payingOnlineInvoiceID === invoice.id ? "Opening secure checkout..." : `Pay ${formatMoney(invoice.outstanding_amount_cents)} securely online`}
@@ -1664,9 +1624,8 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
                       <div className="compact-grid">
                         <input
                           name="amount"
-                          type="number"
-                          min="0"
-                          step="0.01"
+                          inputMode="decimal"
+                          aria-label="Amount paid"
                           defaultValue={(invoice.outstanding_amount_cents / 100).toFixed(2)}
                           required
                         />
@@ -1705,7 +1664,7 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
 									<label className="mini-card" key={`${source.type}:${source.id}`}>
 										<strong>{source.label}</strong>
 										<span className="metric-caption">{formatMoney(source.remainingCents)} remains from this approved {source.type === "estimate" ? "estimate" : "change order"}</span>
-										<input name={`allocation:${source.type}:${source.id}`} type="number" min="0" max={(Math.min(source.remainingCents, remainingApprovedScope) / 100).toFixed(2)} step="0.01" placeholder="Amount to bill ($)" />
+										<input name={`allocation:${source.type}:${source.id}`} inputMode="decimal" placeholder="Amount to bill ($)" />
 									</label>
 								))}
 							</div>
@@ -1723,7 +1682,7 @@ export function ProjectWorkspaceView({ role, projectID }: Props) {
                 <article className="mini-card">
                   <h3>Open balance on the project</h3>
                   <p>{formatMoney(outstandingBalance)} is still open across your current invoices.</p>
-                  <p>Recording payment here updates the shared record immediately for both homeowner and contractor.</p>
+                  <p>Recording a payment does not move money. The contractor sees it as recorded by you.</p>
                 </article>
               </div>
             ) : (

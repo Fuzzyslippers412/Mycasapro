@@ -22,12 +22,12 @@ function emptyDashboard(contractorID: string): ContractorDashboard {
 export function ContractorDashboardView() {
   const { user } = useAuth();
   const searchParams = useSearchParams();
-  const claimToken = searchParams.get("claim") || "";
   const [dashboard, setDashboard] = useState<ContractorDashboard>(() => emptyDashboard(user.id));
   const [loading, setLoading] = useState(true);
   const [savingOrg, setSavingOrg] = useState(false);
   const [startingPayments, setStartingPayments] = useState(false);
   const [providerPaymentsEnabled, setProviderPaymentsEnabled] = useState(false);
+  const [openRequestsAvailable, setOpenRequestsAvailable] = useState(false);
   const [expressingRequestID, setExpressingRequestID] = useState<string | null>(null);
   const [activeOrganizationID, setActiveOrganizationID] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
@@ -53,29 +53,16 @@ export function ContractorDashboardView() {
   }, [user.id]);
 
   useEffect(() => {
-    async function initialize() {
-      let claimError: string | null = null;
-      if (claimToken) {
-        try {
-          const response = await apiFetch(`/api/v1/contractors/${user.id}/invites/${encodeURIComponent(claimToken)}/claim`, { method: "POST" });
-          if (!response.ok) throw new Error(await apiError(response, "Unable to add the awarded project"));
-          const result = (await response.json()) as { organization: { name: string }; project: { title: string } };
-          setNotice(`${result.project.title} was added to ${result.organization.name}.`);
-          window.history.replaceState(null, "", "/contractor");
-        } catch (err) {
-          claimError = err instanceof Error ? err.message : "Unable to add the awarded project";
-        }
-      }
-      await loadDashboard();
-      if (claimError) setError(claimError);
-    }
-    void initialize();
-  }, [claimToken, loadDashboard, user.id]);
+    void loadDashboard();
+  }, [loadDashboard]);
 
   useEffect(() => {
     void apiFetch("/api/v1/meta")
-      .then(async (response) => response.ok ? response.json() as Promise<{ provider_payments?: boolean }> : null)
-      .then((meta) => setProviderPaymentsEnabled(Boolean(meta?.provider_payments)))
+      .then(async (response) => response.ok ? response.json() as Promise<{ provider_payments?: boolean; open_requests?: boolean }> : null)
+      .then((meta) => {
+        setProviderPaymentsEnabled(Boolean(meta?.provider_payments));
+        setOpenRequestsAvailable(Boolean(meta?.open_requests));
+      })
       .catch(() => setProviderPaymentsEnabled(false));
   }, []);
 
@@ -203,22 +190,22 @@ export function ContractorDashboardView() {
       {notice ? <div className="page-notice">{notice}</div> : null}
       {error ? <div className="form-error page-error" role="alert">{error}<button type="button" onClick={() => void loadDashboard()}>Try again</button></div> : null}
       <section className="operations-strip" id="today">
-        <div><span>New requests</span><strong>{dashboard.summary.available_request_count}</strong></div>
+        {openRequestsAvailable ? <div><span>New requests</span><strong>{dashboard.summary.available_request_count}</strong></div> : null}
         <div><span>Active jobs</span><strong>{dashboard.summary.active_project_count}</strong></div>
         <div><span>Quotes due</span><strong>{dashboard.summary.pending_quote_count}</strong></div>
 		<div><span>Completed</span><strong>{dashboard.summary.completed_project_count}</strong></div>
       </section>
 
-      {dashboard.organizations.length > 1 ? (
+      {openRequestsAvailable && dashboard.organizations.length > 1 ? (
         <label className="workspace-switcher"><span>Reviewing opportunities as</span><select value={organization.id} onChange={(event) => setActiveOrganizationID(event.target.value)}>{dashboard.organizations.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
       ) : null}
 
       <section className="section-card payment-readiness-card" aria-labelledby="payment-readiness-title">
         <div className="section-heading-row">
-          <div><p className="kicker">Payments</p><h2 id="payment-readiness-title">Get paid through your workspace</h2></div>
-          <span className={`status-badge ${organization.payment_ready ? "status-completed" : "status-draft"}`}>{organization.payment_ready ? "Ready" : "Setup required"}</span>
+          <div><p className="kicker">Payments</p><h2 id="payment-readiness-title">Online payments</h2></div>
+          <span className={`status-badge ${providerPaymentsEnabled && organization.payment_ready ? "status-completed" : "status-draft"}`}>{!providerPaymentsEnabled ? "Off" : organization.payment_ready ? "Ready" : "Setup required"}</span>
         </div>
-        {organization.payment_ready ? (
+        {providerPaymentsEnabled && organization.payment_ready ? (
           <p>{organization.name} can receive provider-confirmed online payments. MyCasaPro will only mark an invoice paid after the payment provider confirms settlement.</p>
         ) : providerPaymentsEnabled ? (
           <div className="payment-readiness-actions">
@@ -226,12 +213,12 @@ export function ContractorDashboardView() {
             <button className="primary-button" type="button" disabled={startingPayments} onClick={() => void startPaymentSetup(organization.id)}>{startingPayments ? "Opening secure setup..." : organization.payment_provider ? "Continue payment setup" : "Set up online payments"}</button>
           </div>
         ) : (
-          <p>Online payments are disabled on this installation. Manual payment records remain available for money moved outside MyCasaPro.</p>
+          <p>Online payments are off. Homeowners can record payments they made to you outside MyCasaPro.</p>
         )}
       </section>
 
       <section className="contractor-grid">
-        <section className="section-card" id="requests">
+        {openRequestsAvailable ? <section className="section-card" id="requests">
           <div className="section-heading-row"><div><p className="kicker">Inbox</p><h2>Requests to review</h2></div><span className="section-count">{dashboard.available_requests.length}</span></div>
           {dashboard.available_requests.length === 0 ? (
             <CompactEmpty title="Inbox clear" body="New homeowner requests will appear here when they are available." />
@@ -241,19 +228,19 @@ export function ContractorDashboardView() {
                 <article className="job-card" key={item.work_request.id}>
                   <div className="job-card-head"><div><span className={`urgency-tag urgency-${item.work_request.urgency}`}>{item.work_request.urgency}</span><h3>{item.work_request.title}</h3></div><span className="job-location">{item.property.city}, {item.property.region}</span></div>
                   <p>{item.work_request.description}</p>
-                  <div className="job-meta"><span>{item.property.label}</span><span>{item.work_request.area}</span><span>{item.work_request.category}</span></div>
+                  <div className="job-meta"><span>{item.work_request.area}</span><span>{item.work_request.category}</span></div>
                   <p className="opportunity-privacy-note">The exact address and homeowner files stay private until the homeowner awards the job.</p>
                   {item.interests.find((interest) => interest.contractor_org_id === organization.id) ? <div className="interest-confirmation"><strong>Interest sent</strong><span>The homeowner can now review {organization.name}.</span></div> : <button className="secondary-button" type="button" onClick={() => void expressInterest(item.work_request.id)} disabled={expressingRequestID === item.work_request.id}>{expressingRequestID === item.work_request.id ? "Sending interest..." : "Express interest"}</button>}
                 </article>
               ))}
             </div>
           )}
-        </section>
+        </section> : null}
 
         <section className="section-card" id="jobs">
           <div className="section-heading-row"><div><p className="kicker">Pipeline</p><h2>Active jobs</h2></div><span className="section-count">{dashboard.active_projects.length}</span></div>
           {dashboard.active_projects.length === 0 ? (
-            <CompactEmpty title="No active jobs" body="Accepted requests move here with their property and homeowner context intact." />
+            <CompactEmpty title="No active jobs" body="Homeowners invite you with a private link. After they approve your estimate, you can add the job here." />
           ) : (
             <div className="repair-list">
               {dashboard.active_projects.map((item) => (

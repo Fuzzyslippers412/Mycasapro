@@ -103,12 +103,12 @@ export type GuestEstimate = {
 
 export type PublicInviteTask = {
   invite: Pick<WorkRequestInvite, "id" | "expires_at" | "created_at">;
-  property: Pick<Property, "label" | "city" | "region" | "country_code"> &
-    Partial<Pick<Property, "address_line_1" | "address_line_2" | "postal_code">>;
+  property: Pick<Property, "city" | "region" | "country_code"> &
+    Partial<Pick<Property, "label" | "address_line_1" | "address_line_2" | "postal_code">>;
   work_request: Pick<
     WorkRequest,
     "id" | "title" | "category" | "area" | "urgency" | "description" | "preferred_timing" | "status" | "created_at"
-  > & { attachments: Attachment[] };
+  > & { attachments: Attachment[]; withheld_file_count?: number };
   response?: GuestEstimate;
   project?: Project;
   appointments?: Appointment[];
@@ -368,6 +368,7 @@ export type ProjectDetail = {
   invoices: Invoice[];
   messages: ProjectMessage[];
   completion_claims: ProjectCompletionClaim[];
+  online_payment_ready: boolean;
   work_updates: ProjectWorkUpdate[];
   change_orders: ChangeOrder[];
   warranties: ProjectWarranty[];

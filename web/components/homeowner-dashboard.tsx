@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { useAuth } from "@/components/auth-context";
+import { Dialog } from "@/components/dialog";
 import { SiteShell } from "@/components/site-shell";
 import { TenkiangConnection } from "@/components/tenkiang-connection";
 import { apiError, apiFetch, appURL } from "@/lib/api";
@@ -45,6 +46,7 @@ export function HomeownerDashboardView() {
   const [loadingInvites, setLoadingInvites] = useState(false);
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [emailDeliveryAvailable, setEmailDeliveryAvailable] = useState(false);
+  const [openRequestsAvailable, setOpenRequestsAvailable] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [textRecipientPhone, setTextRecipientPhone] = useState("");
   const [estimateRequest, setEstimateRequest] = useState<WorkRequest | null>(null);
@@ -93,7 +95,8 @@ export function HomeownerDashboardView() {
     try {
       const response = await apiFetch("/api/v1/meta");
       if (!response.ok) return;
-      const payload = (await response.json()) as { email_delivery?: boolean };
+      const payload = (await response.json()) as { email_delivery?: boolean; open_requests?: boolean };
+      setOpenRequestsAvailable(Boolean(payload.open_requests));
       setEmailDeliveryAvailable(Boolean(payload.email_delivery));
     } catch {
       setEmailDeliveryAvailable(false);
@@ -158,6 +161,11 @@ export function HomeownerDashboardView() {
     }
   }
 
+  function openRequest() {
+    setError(null);
+    setRequestOpen(true);
+  }
+
   async function handleCreateWorkRequest(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -187,7 +195,7 @@ export function HomeownerDashboardView() {
           urgency: formData.get("urgency"),
           description: formData.get("description"),
           preferred_timing: formData.get("preferred_timing"),
-          visibility: formData.get("visibility"),
+          visibility: formData.get("visibility") || "private",
         }),
       });
       if (!response.ok) throw new Error(await apiError(response, "Unable to report this issue"));
@@ -376,7 +384,7 @@ export function HomeownerDashboardView() {
       });
       if (!response.ok) throw new Error(await apiError(response, "Unable to publish this request"));
       await loadDashboard(true);
-      setNotice("The request is now visible to qualified MyCasaPro contractors. Your street address and files remain private until you award the job.");
+      setNotice("The request is now visible to contractor accounts on this installation. MyCasaPro has not checked their credentials. Your address and files remain private until you award the job.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to publish this request");
     } finally {
@@ -468,6 +476,7 @@ export function HomeownerDashboardView() {
     );
   }
 
+  const dialogOpen = requestOpen || Boolean(sharingRequest || estimateRequest || interestRequest);
   const attentionCount = dashboard.summary.pending_approval_count + dashboard.summary.outstanding_invoice_count;
 
   return (
@@ -475,9 +484,9 @@ export function HomeownerDashboardView() {
       role="homeowner"
       title={currentProperty?.label || `Welcome back, ${firstName(user.display_name)}`}
       description={currentProperty ? formatAddress(currentProperty) : undefined}
-      action={<button className="primary-button" type="button" onClick={() => setRequestOpen(true)}>Report an issue</button>}
+      action={<button className="primary-button" type="button" onClick={openRequest}>Report an issue</button>}
     >
-      {error ? <div className="form-error page-error" role="alert">{error}<button type="button" onClick={() => void loadDashboard()}>Try again</button></div> : null}
+      {error && !dialogOpen ? <div className="form-error page-error" role="alert">{error}<button type="button" onClick={() => void loadDashboard()}>Try again</button></div> : null}
       {notice ? <div className="form-notice page-error" role="status"><span>{notice}</span><button type="button" onClick={() => setNotice(null)}>Dismiss</button></div> : null}
 
       <section className="dashboard-layout" id="overview">
@@ -503,7 +512,7 @@ export function HomeownerDashboardView() {
               <span className="section-count">{dashboard.summary.open_repair_count} open</span>
             </div>
             {dashboard.active_projects.length === 0 && dashboard.work_requests.length === 0 ? (
-              <CompactEmpty title="No repairs reported" body="When something needs attention, report it here and the full record starts immediately." action={<button className="secondary-button" type="button" onClick={() => setRequestOpen(true)}>Report the first issue</button>} />
+              <CompactEmpty title="No repairs reported" body="When something needs attention, report it here and the full record starts immediately." action={<button className="secondary-button" type="button" onClick={openRequest}>Report the first issue</button>} />
             ) : (
               <div className="repair-list">
                 {dashboard.active_projects.map((item) => (
@@ -522,7 +531,7 @@ export function HomeownerDashboardView() {
                     homeownerID={user.id}
                     onShare={() => void openShareRequest(request)}
                     onViewEstimates={() => void openGuestEstimates(request)}
-                    onPublish={() => void publishToMarketplace(request)}
+                    onPublish={openRequestsAvailable ? () => void publishToMarketplace(request) : undefined}
                     onViewInterests={() => void openOpportunityInterests(request)}
                     publishing={updatingVisibilityID === request.id}
                   />
@@ -574,137 +583,118 @@ export function HomeownerDashboardView() {
       <TenkiangConnection />
 
       {requestOpen ? (
-        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setRequestOpen(false); }}>
-          <section className="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="new-request-title">
-            <div className="modal-header"><div><p className="kicker">New repair</p><h2 id="new-request-title">What needs attention?</h2></div><button className="icon-button" type="button" onClick={() => setRequestOpen(false)} aria-label="Close">×</button></div>
-            <form className="modal-form" onSubmit={handleCreateWorkRequest}>
-              <label className="field full-field"><span>Property</span><select name="property_id" defaultValue={currentProperty?.id} required>{dashboard.properties.map((property) => <option key={property.id} value={property.id}>{property.label}</option>)}</select></label>
-              <label className="field full-field"><span>Issue title</span><input name="title" required /></label>
-              <div className="form-row two-columns">
-                <label className="field"><span>Category</span><select name="category" defaultValue="" required><option value="" disabled>Select a category</option><option value="plumbing">Plumbing</option><option value="electrical">Electrical</option><option value="heating-cooling">Heating and cooling</option><option value="appliance">Appliance</option><option value="roof-exterior">Roof or exterior</option><option value="general">General repair</option></select></label>
-                <label className="field"><span>Room or area</span><input name="area" required /></label>
-              </div>
-              <label className="field full-field"><span>What did you notice?</span><textarea name="description" rows={5} required /></label>
-              <label className="field full-field file-picker"><span>Photos or documents <em>Optional</em></span><input name="attachments" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif,application/pdf,.heic,.heif" multiple /><small>Add up to five JPEG, PNG, WebP, HEIC, or PDF files. Each file can be up to 10 MB.</small></label>
-              <div className="form-row two-columns">
-                <label className="field"><span>Urgency</span><select name="urgency" defaultValue="medium" required><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="urgent">Urgent</option></select></label>
-                <label className="field"><span>Preferred timing <em>Optional</em></span><input name="preferred_timing" /></label>
-              </div>
-              <label className="field full-field"><span>Who can discover this request?</span><select name="visibility" defaultValue="private"><option value="private">Keep private</option><option value="qualified_marketplace">Qualified MyCasaPro contractors</option></select><small>Marketplace contractors see the task and approximate location only. Your address and files stay private until you award the work.</small></label>
-              <div className="modal-actions"><button className="text-button" type="button" onClick={() => setRequestOpen(false)}>Cancel</button><button className="primary-button" type="submit" disabled={savingRequest}>{savingRequest ? "Submitting..." : "Submit repair request"}</button></div>
-            </form>
-          </section>
-        </div>
+        <Dialog kicker="New repair" title="What needs attention?" error={error} onClose={() => { setRequestOpen(false); setError(null); }}>
+          <form className="modal-form" onSubmit={handleCreateWorkRequest}>
+            <label className="field full-field"><span>Property</span><select name="property_id" defaultValue={currentProperty?.id} required>{dashboard.properties.map((property) => <option key={property.id} value={property.id}>{property.label}</option>)}</select></label>
+            <label className="field full-field"><span>Issue title</span><input name="title" required /></label>
+            <div className="form-row two-columns">
+              <label className="field"><span>Category</span><select name="category" defaultValue="" required><option value="" disabled>Select a category</option><option value="plumbing">Plumbing</option><option value="electrical">Electrical</option><option value="heating-cooling">Heating and cooling</option><option value="appliance">Appliance</option><option value="roof-exterior">Roof or exterior</option><option value="general">General repair</option></select></label>
+              <label className="field"><span>Room or area</span><input name="area" required /></label>
+            </div>
+            <label className="field full-field"><span>What did you notice?</span><textarea name="description" rows={5} required /></label>
+            <label className="field full-field file-picker"><span>Photos or documents <em>Optional</em></span><input name="attachments" type="file" accept="image/jpeg,image/png,image/webp,application/pdf" multiple /><small>Up to five JPEG, PNG, WebP, or PDF files, 10 MB each. Location data is removed from photos. PDFs are shared only after you award the job.</small></label>
+            <div className="form-row two-columns">
+              <label className="field"><span>Urgency</span><select name="urgency" defaultValue="medium" required><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="urgent">Urgent</option></select></label>
+              <label className="field"><span>Preferred timing <em>Optional</em></span><input name="preferred_timing" /></label>
+            </div>
+            {openRequestsAvailable ? <label className="field full-field"><span>Who can discover this request?</span><select name="visibility" defaultValue="private"><option value="private">Keep private</option><option value="qualified_marketplace">Contractor accounts on this installation</option></select><small>Contractors see the task and approximate location only. MyCasaPro has not checked their credentials.</small></label> : null}
+            <div className="modal-actions"><button className="text-button" type="button" onClick={() => { setRequestOpen(false); setError(null); }}>Cancel</button><button className="primary-button" type="submit" disabled={savingRequest}>{savingRequest ? "Submitting..." : "Submit repair request"}</button></div>
+          </form>
+        </Dialog>
       ) : null}
 
       {sharingRequest ? (
-        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSharingRequest(null); }}>
-          <section className="modal-sheet share-sheet" role="dialog" aria-modal="true" aria-labelledby="share-request-title">
-            <div className="modal-header">
-              <div><p className="kicker">Private invitation</p><h2 id="share-request-title">Share “{sharingRequest.title}”</h2></div>
-              <button className="icon-button" type="button" onClick={() => setSharingRequest(null)} aria-label="Close">×</button>
+        <Dialog kicker="Private invitation" title={`Share “${sharingRequest.title}”`} className="share-sheet" error={error} onClose={() => { setSharingRequest(null); setError(null); }}>
+          <div className="share-modal-body">
+            <div className="share-scope-note">
+              <strong>The contractor does not need a MyCasaPro account.</strong>
+              <p>They will see the issue, room, timing, photos, and approximate location. Your address, home name, account details, and any PDF or HEIC files stay private until you award the job. The link expires after seven days.</p>
             </div>
-            <div className="share-modal-body">
-              {error ? <div className="form-error" role="alert">{error}</div> : null}
-              <div className="share-scope-note">
-                <strong>The contractor does not need a MyCasaPro account.</strong>
-                <p>They will see the issue, room, timing, photos, and approximate location—not your street address or account details. The link expires after seven days.</p>
-              </div>
-              {shareResult ? (
-                <div className="share-link-panel">
-                  <label className="field full-field"><span>{shareResult.invite.recipient_email ? `${deliveryLabel(shareResult.invite.delivery_status)} · ${shareResult.invite.recipient_email}` : "New private estimate link"}</span><input value={shareResult.share_url} readOnly onFocus={(event) => event.currentTarget.select()} /></label>
-                  <div className="share-link-actions">
-                    <button className="primary-button" type="button" onClick={() => void copyShareLink()}>{copiedInvite ? "Copied" : "Copy link"}</button>
-                    <a className="secondary-button" href={shareViaTextURL(shareResult.share_url, textRecipientPhone)}>Text link</a>
-                    <a className="secondary-button" href={shareViaEmailURL(shareResult.share_url)}>Email link</a>
-                    <a className="secondary-button" href={shareResult.share_url} target="_blank" rel="noreferrer">Preview</a>
-                  </div>
+            {shareResult ? (
+              <div className="share-link-panel">
+                <label className="field full-field"><span>{shareResult.invite.recipient_email ? `${deliveryLabel(shareResult.invite.delivery_status)} · ${shareResult.invite.recipient_email}` : "New private estimate link"}</span><input value={shareResult.share_url} readOnly onFocus={(event) => event.currentTarget.select()} /></label>
+                <div className="share-link-actions">
+                  <button className="primary-button" type="button" onClick={() => void copyShareLink()}>{copiedInvite ? "Copied" : "Copy link"}</button>
+                  <a className="secondary-button" href={shareViaTextURL(shareResult.share_url, textRecipientPhone)}>Text link</a>
+                  <a className="secondary-button" href={shareViaEmailURL(shareResult.share_url)}>Email link</a>
+                  <a className="secondary-button" href={shareResult.share_url} target="_blank" rel="noreferrer">Preview</a>
                 </div>
-              ) : null}
-              <form className="invite-delivery-form" onSubmit={(event) => void sendInviteText(event)}>
-                <div className="invite-delivery-heading"><h3>Text the contractor</h3><p>Create a private link and open your Messages app with the job invitation ready to send.</p></div>
+              </div>
+            ) : null}
+            <form className="invite-delivery-form" onSubmit={(event) => void sendInviteText(event)}>
+              <div className="invite-delivery-heading"><h3>Text the contractor</h3><p>Create a private link and open your Messages app with the job invitation ready to send.</p></div>
+              <div className="form-row two-columns">
+                <label className="field"><span>Contractor name <em>Optional</em></span><input name="recipient_name" autoComplete="name" maxLength={120} /></label>
+                <label className="field"><span>Mobile number</span><input name="recipient_phone" type="tel" autoComplete="tel" inputMode="tel" maxLength={30} placeholder="(555) 555-0123" required /></label>
+              </div>
+              <button className="primary-button" type="submit" disabled={creatingInvite}>{creatingInvite ? "Preparing text..." : "Open text invitation"}</button>
+              <p className="muted-copy">MyCasaPro does not send the message in the background. You review it and tap Send in your messaging app.</p>
+            </form>
+            {emailDeliveryAvailable ? (
+              <form className="invite-delivery-form" onSubmit={(event) => void sendInviteEmail(event)}>
+                <div className="invite-delivery-heading"><h3>Email the contractor</h3><p>We will send the private link and record its delivery status.</p></div>
                 <div className="form-row two-columns">
                   <label className="field"><span>Contractor name <em>Optional</em></span><input name="recipient_name" autoComplete="name" maxLength={120} /></label>
-                  <label className="field"><span>Mobile number</span><input name="recipient_phone" type="tel" autoComplete="tel" inputMode="tel" maxLength={30} placeholder="(555) 555-0123" required /></label>
+                  <label className="field"><span>Email</span><input name="recipient_email" type="email" autoComplete="email" required /></label>
                 </div>
-                <button className="primary-button" type="submit" disabled={creatingInvite}>{creatingInvite ? "Preparing text..." : "Open text invitation"}</button>
-                <p className="muted-copy">MyCasaPro does not send the message in the background. You review it and tap Send in your messaging app.</p>
+                <button className="primary-button" type="submit" disabled={creatingInvite}>{creatingInvite ? "Preparing invitation..." : "Send private invitation"}</button>
               </form>
-              {emailDeliveryAvailable ? (
-                <form className="invite-delivery-form" onSubmit={(event) => void sendInviteEmail(event)}>
-                  <div className="invite-delivery-heading"><h3>Email the contractor</h3><p>We will send the private link and record its delivery status.</p></div>
-                  <div className="form-row two-columns">
-                    <label className="field"><span>Contractor name <em>Optional</em></span><input name="recipient_name" autoComplete="name" maxLength={120} /></label>
-                    <label className="field"><span>Email</span><input name="recipient_email" type="email" autoComplete="email" required /></label>
+            ) : (
+              <div className="invite-delivery-unavailable"><strong>Email delivery is not configured here.</strong><p>Create a private link and send it through your usual email or messaging app.</p></div>
+            )}
+            <div className="share-link-only"><span>Or share it yourself</span><button className="secondary-button" type="button" disabled={creatingInvite} onClick={() => void createInvite()}>{creatingInvite ? "Creating..." : "Create private link"}</button></div>
+            <section className="invite-register" aria-labelledby="invite-register-title">
+              <div className="invite-register-heading"><h3 id="invite-register-title">Invitation history</h3><span>{invites.length}</span></div>
+              {loadingInvites ? <p className="muted-copy">Loading invitation history...</p> : null}
+              {!loadingInvites && invites.length === 0 ? <p className="muted-copy">No links have been issued for this repair.</p> : null}
+              {invites.map((invite) => {
+                const inactive = Boolean(invite.revoked_at) || new Date(invite.expires_at).getTime() <= Date.now();
+                return (
+                  <div className="invite-register-row" key={invite.id}>
+                    <div><strong>{invite.recipient_name || invite.recipient_email || (inactive ? (invite.revoked_at ? "Revoked link" : "Expired link") : "Private link")}</strong><small>{invite.recipient_email ? `${deliveryLabel(invite.delivery_status)} · ` : ""}Created {formatShortDate(invite.created_at)} · expires {formatDateTime(invite.expires_at)}</small></div>
+                    {!inactive ? <button className="text-button danger-text" type="button" onClick={() => void revokeInvite(invite.id)}>Revoke</button> : null}
                   </div>
-                  <button className="primary-button" type="submit" disabled={creatingInvite}>{creatingInvite ? "Preparing invitation..." : "Send private invitation"}</button>
-                </form>
-              ) : (
-                <div className="invite-delivery-unavailable"><strong>Email delivery is not configured here.</strong><p>Create a private link and send it through your usual email or messaging app.</p></div>
-              )}
-              <div className="share-link-only"><span>Or share it yourself</span><button className="secondary-button" type="button" disabled={creatingInvite} onClick={() => void createInvite()}>{creatingInvite ? "Creating..." : "Create private link"}</button></div>
-              <section className="invite-register" aria-labelledby="invite-register-title">
-                <div className="invite-register-heading"><h3 id="invite-register-title">Invitation history</h3><span>{invites.length}</span></div>
-                {loadingInvites ? <p className="muted-copy">Loading invitation history...</p> : null}
-                {!loadingInvites && invites.length === 0 ? <p className="muted-copy">No links have been issued for this repair.</p> : null}
-                {invites.map((invite) => {
-                  const inactive = Boolean(invite.revoked_at) || new Date(invite.expires_at).getTime() <= Date.now();
-                  return (
-                    <div className="invite-register-row" key={invite.id}>
-                      <div><strong>{invite.recipient_name || invite.recipient_email || (inactive ? (invite.revoked_at ? "Revoked link" : "Expired link") : "Private link")}</strong><small>{invite.recipient_email ? `${deliveryLabel(invite.delivery_status)} · ` : ""}Created {formatShortDate(invite.created_at)} · expires {formatDateTime(invite.expires_at)}</small></div>
-                      {!inactive ? <button className="text-button danger-text" type="button" onClick={() => void revokeInvite(invite.id)}>Revoke</button> : null}
-                    </div>
-                  );
-                })}
-              </section>
-            </div>
-          </section>
-        </div>
+                );
+              })}
+            </section>
+          </div>
+        </Dialog>
       ) : null}
 
       {estimateRequest ? (
-        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setEstimateRequest(null); }}>
-          <section className="modal-sheet estimate-review-sheet" role="dialog" aria-modal="true" aria-labelledby="guest-estimates-title">
-            <div className="modal-header">
-              <div><p className="kicker">Contractor responses</p><h2 id="guest-estimates-title">Estimates for “{estimateRequest.title}”</h2></div>
-              <button className="icon-button" type="button" onClick={() => setEstimateRequest(null)} aria-label="Close">×</button>
-            </div>
-            <div className="estimate-review-body">
-              {loadingEstimates ? <p className="muted-copy">Loading estimates...</p> : null}
-              {!loadingEstimates && guestEstimates.length === 0 ? <CompactEmpty title="No estimates received" body="Share a private link with a contractor and their response will appear here." /> : null}
-              {guestEstimates.map((estimate) => (
-                <article className="guest-estimate-record" key={estimate.id}>
-                  <header><div><p className="kicker">Received {formatDateTime(estimate.created_at)}</p><h3>{estimate.business_name || estimate.contractor_name}</h3><p>{estimate.business_name ? `${estimate.contractor_name} · ` : ""}<a href={`mailto:${estimate.email}`}>{estimate.email}</a></p></div><div className="guest-estimate-price"><strong>{formatMoney(estimate.total_amount_cents)}</strong><StatusBadge status={estimate.status} /></div></header>
-                  <p className="estimate-summary">{estimate.summary}</p>
-                  <dl className="estimate-lines">{estimate.line_items.map((item) => <div key={item.id}><dt>{item.label}</dt><dd>{formatMoney(item.amount_cents)}</dd></div>)}</dl>
-                  {estimate.available_timing ? <p className="estimate-detail"><strong>Availability</strong>{estimate.available_timing}</p> : null}
-                  {estimate.notes ? <p className="estimate-detail"><strong>Notes</strong>{estimate.notes}</p> : null}
-                  {estimate.status === "submitted" ? <div className="guest-estimate-actions"><button className="primary-button" type="button" disabled={decidingGuestEstimateID === estimate.id} onClick={() => void decideGuestEstimate(estimate, "approve")}>{decidingGuestEstimateID === estimate.id ? "Saving..." : "Approve and create project"}</button><button className="secondary-button" type="button" disabled={decidingGuestEstimateID === estimate.id} onClick={() => void decideGuestEstimate(estimate, "reject")}>Decline</button></div> : null}
-                  {estimate.awarded_project_id ? <Link className="text-button" href={`/homeowner/projects/${estimate.awarded_project_id}`}>Open project workspace</Link> : null}
-                </article>
-              ))}
-            </div>
-          </section>
-        </div>
+        <Dialog kicker="Contractor responses" title={`Estimates for “${estimateRequest.title}”`} className="estimate-review-sheet" error={error} onClose={() => { setEstimateRequest(null); setError(null); }}>
+          <div className="estimate-review-body">
+            {loadingEstimates ? <p className="muted-copy">Loading estimates...</p> : null}
+            {!loadingEstimates && guestEstimates.length === 0 ? <CompactEmpty title="No estimates received" body="Share a private link with a contractor and their response will appear here." /> : null}
+            {guestEstimates.map((estimate) => (
+              <article className="guest-estimate-record" key={estimate.id}>
+                <header><div><p className="kicker">Received {formatDateTime(estimate.created_at)}</p><h3>{estimate.business_name || estimate.contractor_name}</h3><p>{estimate.business_name ? `${estimate.contractor_name} · ` : ""}<a href={`mailto:${estimate.email}`}>{estimate.email}</a></p></div><div className="guest-estimate-price"><strong>{formatMoney(estimate.total_amount_cents)}</strong><StatusBadge status={estimate.status} /></div></header>
+                <p className="estimate-summary">{estimate.summary}</p>
+                <dl className="estimate-lines">{estimate.line_items.map((item) => <div key={item.id}><dt>{item.label}</dt><dd>{formatMoney(item.amount_cents)}</dd></div>)}</dl>
+                {estimate.available_timing ? <p className="estimate-detail"><strong>Availability</strong>{estimate.available_timing}</p> : null}
+                {estimate.notes ? <p className="estimate-detail"><strong>Notes</strong>{estimate.notes}</p> : null}
+                {estimate.status === "submitted" ? <div className="guest-estimate-actions"><button className="primary-button" type="button" disabled={decidingGuestEstimateID === estimate.id} onClick={() => void decideGuestEstimate(estimate, "approve")}>{decidingGuestEstimateID === estimate.id ? "Saving..." : "Approve and create project"}</button><button className="secondary-button" type="button" disabled={decidingGuestEstimateID === estimate.id} onClick={() => void decideGuestEstimate(estimate, "reject")}>Decline</button></div> : null}
+                {estimate.awarded_project_id ? <Link className="text-button" href={`/homeowner/projects/${estimate.awarded_project_id}`}>Open project workspace</Link> : null}
+              </article>
+            ))}
+          </div>
+        </Dialog>
       ) : null}
 
       {interestRequest ? (
-        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setInterestRequest(null); }}>
-          <section className="modal-sheet estimate-review-sheet" role="dialog" aria-modal="true" aria-labelledby="opportunity-interests-title">
-            <div className="modal-header"><div><p className="kicker">Contractor interest</p><h2 id="opportunity-interests-title">Choose who can work on “{interestRequest.title}”</h2></div><button className="icon-button" type="button" onClick={() => setInterestRequest(null)} aria-label="Close">×</button></div>
-            <div className="estimate-review-body">
-              <div className="share-scope-note"><strong>Awarding creates the shared project.</strong><p>Only the selected company receives the exact address, homeowner files, and project workspace. Other interested companies lose access to the opportunity.</p></div>
-              {loadingInterests ? <p className="muted-copy">Loading contractor interest...</p> : null}
-              {!loadingInterests && opportunityInterests.length === 0 ? <CompactEmpty title="No responses yet" body="Qualified contractors can express interest while this request is published." /> : null}
-              {opportunityInterests.map((interest) => (
-                <article className="opportunity-interest-card" key={interest.id}>
-                  <div><p className="kicker">Received {formatDateTime(interest.created_at)}</p><h3>{interest.organization_name}</h3>{interest.message ? <p>{interest.message}</p> : null}</div>
-                  {interest.status === "interested" ? <button className="primary-button" type="button" onClick={() => void awardOpportunity(interest)} disabled={awardingInterestID === interest.id}>{awardingInterestID === interest.id ? "Creating project..." : "Award job"}</button> : <StatusBadge status={interest.status} />}
-                </article>
-              ))}
-            </div>
-          </section>
-        </div>
+        <Dialog kicker="Contractor interest" title={`Choose who can work on “${interestRequest.title}”`} className="estimate-review-sheet" error={error} onClose={() => { setInterestRequest(null); setError(null); }}>
+          <div className="estimate-review-body">
+            <div className="share-scope-note"><strong>Awarding creates the shared project.</strong><p>Only the selected company receives the exact address, homeowner files, and project workspace. Other interested companies lose access to the opportunity.</p></div>
+            {loadingInterests ? <p className="muted-copy">Loading contractor interest...</p> : null}
+            {!loadingInterests && opportunityInterests.length === 0 ? <CompactEmpty title="No responses yet" body="Contractors can express interest while this request is published." /> : null}
+            {opportunityInterests.map((interest) => (
+              <article className="opportunity-interest-card" key={interest.id}>
+                <div><p className="kicker">Received {formatDateTime(interest.created_at)}</p><h3>{interest.organization_name}</h3>{interest.message ? <p>{interest.message}</p> : null}</div>
+                {interest.status === "interested" ? <button className="primary-button" type="button" onClick={() => void awardOpportunity(interest)} disabled={awardingInterestID === interest.id}>{awardingInterestID === interest.id ? "Creating project..." : "Award job"}</button> : <StatusBadge status={interest.status} />}
+              </article>
+            ))}
+          </div>
+        </Dialog>
       ) : null}
     </SiteShell>
   );
@@ -718,8 +708,8 @@ function ActionRow({ tone, title, detail }: { tone: string; title: string; detai
   return <div className="action-row"><span className="action-dot" data-tone={tone} /><div><strong>{title}</strong><p>{detail}</p></div><span className="row-arrow">→</span></div>;
 }
 
-function RepairRequestRow({ request, property, homeownerID, onShare, onViewEstimates, onPublish, onViewInterests, publishing }: { request: WorkRequest; property?: Property; homeownerID: string; onShare: () => void; onViewEstimates: () => void; onPublish: () => void; onViewInterests: () => void; publishing: boolean }) {
-  return <article className="repair-row repair-request-row"><span className="repair-marker" data-tone={request.urgency === "urgent" || request.urgency === "high" ? "urgent" : "new"} /><span className="repair-copy"><strong>{request.title}</strong><small>{property?.label || "Property"} · {request.area} · {formatShortDate(request.created_at)}</small><span className="request-sharing-state">{request.visibility === "qualified_marketplace" ? "Marketplace · address protected" : request.visibility === "invite_only" ? "Private links issued" : "Private"}</span>{request.attachments?.length ? <span className="attachment-links">{request.attachments.slice(0, 3).map((attachment) => <a key={attachment.id} href={`${appURL}/api/v1/homeowners/${homeownerID}/work-requests/${request.id}/attachments/${attachment.id}`} target="_blank" rel="noreferrer">{attachment.content_type.startsWith("image/") ? "Photo" : "PDF"}: {attachment.file_name}</a>)}{request.attachments.length > 3 ? <em>+{request.attachments.length - 3} more</em> : null}</span> : null}</span><StatusBadge status={request.status} /><span className="repair-row-actions">{request.visibility !== "qualified_marketplace" ? <button type="button" onClick={onPublish} disabled={publishing}>{publishing ? "Publishing..." : "Find contractors"}</button> : null}{request.interest_count > 0 ? <button type="button" onClick={onViewInterests}>Review {request.interest_count} interested</button> : null}<button type="button" onClick={onShare}>Private invite</button>{request.guest_estimate_count > 0 ? <button type="button" onClick={onViewEstimates}>Review {request.guest_estimate_count} estimate{request.guest_estimate_count === 1 ? "" : "s"}</button> : null}</span></article>;
+function RepairRequestRow({ request, property, homeownerID, onShare, onViewEstimates, onPublish, onViewInterests, publishing }: { request: WorkRequest; property?: Property; homeownerID: string; onShare: () => void; onViewEstimates: () => void; onPublish?: () => void; onViewInterests: () => void; publishing: boolean }) {
+  return <article className="repair-row repair-request-row"><span className="repair-marker" data-tone={request.urgency === "urgent" || request.urgency === "high" ? "urgent" : "new"} /><span className="repair-copy"><strong>{request.title}</strong><small>{property?.label || "Property"} · {request.area} · {formatShortDate(request.created_at)}</small><span className="request-sharing-state">{onPublish && request.visibility === "qualified_marketplace" ? "Open request · address protected" : request.visibility === "invite_only" ? "Private links issued" : "Private"}</span>{request.attachments?.length ? <span className="attachment-links">{request.attachments.slice(0, 3).map((attachment) => <a key={attachment.id} href={`${appURL}/api/v1/homeowners/${homeownerID}/work-requests/${request.id}/attachments/${attachment.id}`} target="_blank" rel="noreferrer">{attachment.content_type.startsWith("image/") ? "Photo" : "PDF"}: {attachment.file_name}</a>)}{request.attachments.length > 3 ? <em>+{request.attachments.length - 3} more</em> : null}</span> : null}</span><StatusBadge status={request.status} /><span className="repair-row-actions">{onPublish && request.visibility !== "qualified_marketplace" ? <button type="button" onClick={onPublish} disabled={publishing}>{publishing ? "Publishing..." : "Find contractors"}</button> : null}{request.interest_count > 0 ? <button type="button" onClick={onViewInterests}>Review {request.interest_count} interested</button> : null}<button type="button" onClick={onShare}>Private invite</button>{request.guest_estimate_count > 0 ? <button type="button" onClick={onViewEstimates}>Review {request.guest_estimate_count} estimate{request.guest_estimate_count === 1 ? "" : "s"}</button> : null}</span></article>;
 }
 
 class AttachmentUploadError extends Error {}

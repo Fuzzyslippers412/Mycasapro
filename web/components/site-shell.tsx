@@ -25,7 +25,6 @@ const navigation: Record<WorkspaceRole, Array<{ label: string; href: string; ico
   ],
   contractor: [
     { label: "Today", href: "/contractor#today", icon: "overview" },
-    { label: "Requests", href: "/contractor#requests", icon: "requests" },
     { label: "Jobs", href: "/contractor#jobs", icon: "jobs" },
   ],
 };

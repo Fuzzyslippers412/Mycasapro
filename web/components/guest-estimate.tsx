@@ -2,6 +2,7 @@
 
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { apiError, apiFetch, appURL } from "@/lib/api";
+import { parseMoneyToCents, pricedItems } from "@/lib/money";
 import type { Appointment, Attachment, GuestEstimate, ProjectCompletionClaim, ProjectMessage, PublicInviteTask } from "@/lib/types";
 
 type EstimateLine = { id: number; label: string; amount: string };
@@ -24,6 +25,7 @@ export function GuestEstimateView({ token }: { token: string }) {
   const [uploadingCompletionEvidence, setUploadingCompletionEvidence] = useState(false);
   const [submitted, setSubmitted] = useState<GuestEstimate | null>(null);
   const [lines, setLines] = useState<EstimateLine[]>([{ id: 1, label: "Labor and materials", amount: "" }]);
+  const [emailAvailable, setEmailAvailable] = useState(false);
   const [nextLineID, setNextLineID] = useState(2);
 
   const loadTask = useCallback(async (background = false) => {
@@ -64,7 +66,14 @@ export function GuestEstimateView({ token }: { token: string }) {
     };
   }, [loadTask]);
 
-  const estimateTotal = useMemo(() => lines.reduce((total, line) => total + parseDollarAmount(line.amount), 0), [lines]);
+  useEffect(() => {
+    void apiFetch("/api/v1/meta")
+      .then(async (response) => response.ok ? response.json() as Promise<{ email_delivery?: boolean }> : null)
+      .then((meta) => setEmailAvailable(Boolean(meta?.email_delivery)))
+      .catch(() => setEmailAvailable(false));
+  }, []);
+
+  const estimateTotal = useMemo(() => lines.reduce((total, line) => total + parseMoneyToCents(line.amount), 0), [lines]);
 
   async function startWork() {
     setStartingWork(true);
@@ -115,17 +124,13 @@ export function GuestEstimateView({ token }: { token: string }) {
     if (!task?.project) return;
     const form = event.currentTarget;
     const formData = new FormData(form);
-    const labor = parseDollarAmount(String(formData.get("labor_amount") || ""));
-    const materials = parseDollarAmount(String(formData.get("materials_amount") || ""));
-    const other = parseDollarAmount(String(formData.get("other_amount") || ""));
-    const otherLabel = String(formData.get("other_label") || "").trim();
-    const lineItems = [
-      labor > 0 ? { label: "Additional labor", amount_cents: labor } : null,
-      materials > 0 ? { label: "Additional materials", amount_cents: materials } : null,
-      otherLabel && other > 0 ? { label: otherLabel, amount_cents: other } : null,
-    ].filter((item): item is { label: string; amount_cents: number } => item !== null);
-    if (!lineItems.length) {
-      setError("Add at least one priced item to the change order.");
+    const { items: lineItems, error: priceError } = pricedItems([
+      { label: "Additional labor", amount: formData.get("labor_amount") },
+      { label: "Additional materials", amount: formData.get("materials_amount") },
+      { label: String(formData.get("other_label") || ""), amount: formData.get("other_amount") },
+    ]);
+    if (priceError) {
+      setError(priceError);
       return;
     }
     setSubmittingChangeOrder(true);
@@ -205,9 +210,9 @@ export function GuestEstimateView({ token }: { token: string }) {
     event.preventDefault();
     const form = event.currentTarget;
     const formData = new FormData(form);
-    const lineItems = lines.map((line) => ({ label: line.label.trim(), amount_cents: parseDollarAmount(line.amount) }));
-    if (lineItems.some((line) => !line.label || line.amount_cents < 0)) {
-      setError("Add a description and a valid amount for every estimate line.");
+    const { items: lineItems, error: priceError } = pricedItems(lines);
+    if (priceError || lineItems.length !== lines.length) {
+      setError(priceError || "Add a description and an amount above zero for every estimate line.");
       return;
     }
     setSubmitting(true);
@@ -231,6 +236,7 @@ export function GuestEstimateView({ token }: { token: string }) {
         throw new Error(await apiError(response, "Unable to send this estimate"));
       }
       setSubmitted((await response.json()) as GuestEstimate);
+      void loadTask(true);
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to send this estimate");
@@ -424,7 +430,8 @@ export function GuestEstimateView({ token }: { token: string }) {
     return <GuestPageFrame><section className="guest-unavailable"><p className="kicker">Link unavailable</p><h1>This repair invitation is closed.</h1><p>{error || "The link may have expired or been revoked."} Ask the homeowner to send a new private link if they still need your estimate.</p></section></GuestPageFrame>;
   }
 
-  const response = submitted || task.response;
+  // The server knows about approvals that happened after this page sent the estimate.
+  const response = task.response || submitted;
   if (response) {
     const approved = response.status === "approved";
     const rejected = response.status === "rejected";
@@ -457,7 +464,7 @@ export function GuestEstimateView({ token }: { token: string }) {
             <div className="guest-project-grid">
               <section className="guest-project-card">
                 <p className="kicker">Work site</p>
-                <h2>{task.property.label}</h2>
+                <h2>{task.property.label || "Project address"}</h2>
                 <p>{task.property.address_line_1}<br />{task.property.address_line_2 ? <>{task.property.address_line_2}<br /></> : null}{task.property.city}, {task.property.region} {task.property.postal_code}</p>
                 {canStartWork ? <button className="primary-button guest-claim-button" type="button" onClick={() => void startWork()} disabled={startingWork}>{startingWork ? "Starting work..." : "Start approved work"}</button> : null}
                 {task.project?.status === "in_progress" ? <p className="guest-reschedule-note">Work is in progress{task.project.started_at ? ` since ${formatDateTime(task.project.started_at)}` : ""}.</p> : null}
@@ -470,8 +477,8 @@ export function GuestEstimateView({ token }: { token: string }) {
                   </form>
                 ) : null}
                 {workUpdates.length ? <div className="guest-message-feed">{workUpdates.slice(0, 3).map((update) => <article key={update.id}><header><strong>{update.kind === "blocked" ? "Blocker" : update.kind === "resumed" ? "Work resumed" : "Progress"}</strong><time>{formatDateTime(update.created_at)}</time></header><p>{update.summary}</p></article>)}</div> : null}
-                <a className="primary-button guest-claim-button" href={`/contractor?claim=${encodeURIComponent(token)}`}>Manage this project in MyCasaPro</a>
-                <p className="guest-fine-print">Create or sign in to a contractor account for messages, invoices, and photo evidence. You can coordinate the visit and submit the completed work below without an account.</p>
+                {emailAvailable ? <><a className="primary-button guest-claim-button" href={`/contractor/claim#request=${encodeURIComponent(token)}`}>Manage this project in MyCasaPro</a>
+                <p className="guest-fine-print">A contractor account adds invoices. We confirm it through {response.email}, and this private link stops working after you confirm. You can do everything on this page without an account.</p></> : null}
               </section>
               <section className="guest-project-card">
                 <p className="kicker">Visit coordination</p>
@@ -650,15 +657,16 @@ export function GuestEstimateView({ token }: { token: string }) {
         <section className="guest-task-column">
           <p className="kicker">Private estimate request</p>
           <h1>{task.work_request.title}</h1>
-          <p className="guest-location">{task.property.label} · {task.property.city}, {task.property.region}</p>
+          <p className="guest-location">{task.property.city}, {task.property.region}</p>
           <div className="guest-task-meta"><span>{humanize(task.work_request.category)}</span><span>{task.work_request.area}</span><span data-urgency={task.work_request.urgency}>{humanize(task.work_request.urgency)} priority</span></div>
           <section className="guest-task-section"><h2>What the homeowner noticed</h2><p>{task.work_request.description}</p></section>
           {task.work_request.preferred_timing ? <section className="guest-task-section"><h2>Preferred timing</h2><p>{task.work_request.preferred_timing}</p></section> : null}
           <section className="guest-task-section">
             <h2>Photos and documents</h2>
-            {task.work_request.attachments.length === 0 ? <p className="muted-copy">No files were included.</p> : <div className="guest-attachments">{task.work_request.attachments.map((attachment) => <a key={attachment.id} href={`${appURL}${attachment.content_path}`} target="_blank" rel="noreferrer"><span>{attachment.content_type.startsWith("image/") ? "Photo" : "Document"}</span><strong>{attachment.file_name}</strong><small>{formatFileSize(attachment.size_bytes)}</small></a>)}</div>}
+            {task.work_request.withheld_file_count ? <p className="muted-copy">{task.work_request.withheld_file_count === 1 ? "1 file is" : `${task.work_request.withheld_file_count} files are`} shared only with the contractor the homeowner chooses.</p> : null}
+            {task.work_request.attachments.length === 0 ? (task.work_request.withheld_file_count ? null : <p className="muted-copy">No files were included.</p>) : <div className="guest-attachments">{task.work_request.attachments.map((attachment) => <a key={attachment.id} href={`${appURL}${attachment.content_path}`} target="_blank" rel="noreferrer"><span>{attachment.content_type.startsWith("image/") ? "Photo" : "Document"}</span><strong>{attachment.file_name}</strong><small>{formatFileSize(attachment.size_bytes)}</small></a>)}</div>}
           </section>
-          <p className="guest-privacy-note">For privacy, this page shows only the approximate property location. Coordinate the exact address and visit details directly with the homeowner.</p>
+          <p className="guest-privacy-note">For privacy, this page shows only the approximate location. The address appears here if the homeowner approves your estimate.</p>
         </section>
 
         <section className="guest-form-column">
@@ -668,10 +676,10 @@ export function GuestEstimateView({ token }: { token: string }) {
             <div className="form-row two-columns"><label className="field"><span>Your name</span><input name="contractor_name" autoComplete="name" required /></label><label className="field"><span>Business name <em>Optional</em></span><input name="business_name" autoComplete="organization" /></label></div>
             <label className="field full-field"><span>Email</span><input name="email" type="email" autoComplete="email" required /><small>The homeowner will use this to follow up about your estimate.</small></label>
             <label className="field full-field"><span>Scope of work</span><textarea name="summary" rows={5} placeholder="Explain what you will repair, replace, or inspect." required /></label>
-            <fieldset className="estimate-builder"><legend>Price breakdown</legend>{lines.map((line, index) => <div className="estimate-builder-row" key={line.id}><label><span>{index === 0 ? "Item" : `Item ${index + 1}`}</span><input value={line.label} onChange={(event) => updateLine(line.id, "label", event.target.value)} required /></label><label><span>Amount</span><span className="money-input"><b>$</b><input value={line.amount} onChange={(event) => updateLine(line.id, "amount", event.target.value)} inputMode="decimal" pattern="[0-9]*[.]?[0-9]{0,2}" placeholder="0.00" required /></span></label>{lines.length > 1 ? <button type="button" onClick={() => removeLine(line.id)} aria-label={`Remove item ${index + 1}`}>×</button> : <span />}</div>)}<div className="estimate-builder-footer"><button type="button" onClick={addLine} disabled={lines.length >= 12}>+ Add line</button><p><span>Estimate total</span><strong>{formatMoney(estimateTotal)}</strong></p></div></fieldset>
+            <fieldset className="estimate-builder"><legend>Price breakdown</legend>{lines.map((line, index) => <div className="estimate-builder-row" key={line.id}><label><span>{index === 0 ? "Item" : `Item ${index + 1}`}</span><input value={line.label} onChange={(event) => updateLine(line.id, "label", event.target.value)} required /></label><label><span>Amount</span><span className="money-input"><b>$</b><input value={line.amount} onChange={(event) => updateLine(line.id, "amount", event.target.value)} inputMode="decimal" placeholder="0.00" required /></span></label>{lines.length > 1 ? <button type="button" onClick={() => removeLine(line.id)} aria-label={`Remove item ${index + 1}`}>×</button> : <span />}</div>)}<div className="estimate-builder-footer"><button type="button" onClick={addLine} disabled={lines.length >= 12}>+ Add line</button><p><span>Estimate total</span><strong>{Number.isNaN(estimateTotal) ? "Check amounts" : formatMoney(estimateTotal)}</strong></p></div></fieldset>
             <label className="field full-field"><span>Availability <em>Optional</em></span><input name="available_timing" placeholder="For example, Tuesday afternoon or within 7 days" /></label>
             <label className="field full-field"><span>Notes or terms <em>Optional</em></span><textarea name="notes" rows={3} placeholder="Warranty, exclusions, payment terms, or questions." /></label>
-            <div className="guest-submit"><p>By sending this estimate, you confirm the information is accurate and may be shared with the homeowner.</p><button className="primary-button" type="submit" disabled={submitting}>{submitting ? "Sending estimate..." : `Send ${formatMoney(estimateTotal)} estimate`}</button></div>
+            <div className="guest-submit"><p>By sending this estimate, you confirm the information is accurate and may be shared with the homeowner.</p><button className="primary-button" type="submit" disabled={submitting}>{submitting ? "Sending estimate..." : Number.isNaN(estimateTotal) ? "Send estimate" : `Send ${formatMoney(estimateTotal)} estimate`}</button></div>
           </form>
         </section>
       </main>
@@ -681,11 +689,6 @@ export function GuestEstimateView({ token }: { token: string }) {
 
 function GuestPageFrame({ children }: { children: React.ReactNode }) {
   return <div className="guest-page"><header className="guest-header"><a className="auth-brand" href="/"><span className="brand-name">MyCasa</span><span className="brand-pro">Pro</span></a><p>Home repair, clearly documented</p></header>{children}</div>;
-}
-
-function parseDollarAmount(value: string) {
-  const amount = Number(value);
-  return Number.isFinite(amount) && amount >= 0 ? Math.round(amount * 100) : -1;
 }
 
 function humanize(value: string) {
