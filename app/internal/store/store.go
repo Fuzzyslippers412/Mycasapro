@@ -43,6 +43,7 @@ var (
 	ErrInviteExpired               = errors.New("invite expired")
 	ErrInviteRevoked               = errors.New("invite revoked")
 	ErrInviteRateLimited           = errors.New("invite rate limited")
+	ErrClaimConfirmationInvalid    = errors.New("claim confirmation invalid")
 	ErrOpportunityInterestNotFound = errors.New("opportunity interest not found")
 	ErrOpportunityInterestExists   = errors.New("opportunity interest already exists")
 	ErrForbidden                   = errors.New("forbidden")
@@ -189,12 +190,6 @@ type DecideGuestEstimateInput struct {
 	Decision        domain.GuestEstimateStatus
 	DecisionNote    string
 	Now             time.Time
-}
-
-type ClaimGuestProjectInput struct {
-	ContractorUserID string
-	TokenHash        string
-	Now              time.Time
 }
 
 type CreateOrganizationInput struct {
@@ -489,7 +484,8 @@ type Store interface {
 	CreateGuestCompletionClaim(context.Context, CreateGuestCompletionClaimInput) (domain.ProjectCompletionClaim, error)
 	ListGuestEstimates(context.Context, string, string) ([]domain.GuestEstimate, error)
 	DecideGuestEstimate(context.Context, DecideGuestEstimateInput) (domain.GuestEstimateDecision, error)
-	ClaimGuestProject(context.Context, ClaimGuestProjectInput) (domain.GuestProjectClaim, error)
+	RequestGuestProjectClaim(context.Context, RequestGuestProjectClaimInput) (string, error)
+	ConfirmGuestProjectClaim(context.Context, ConfirmGuestProjectClaimInput) (domain.GuestProjectClaim, error)
 	GetHomeownerDashboard(context.Context, string) (domain.HomeownerDashboard, error)
 	CreateOrganization(context.Context, CreateOrganizationInput) (domain.Organization, error)
 	ListOrganizations(context.Context, string) ([]domain.Organization, error)

@@ -13,30 +13,31 @@ import (
 )
 
 type MemoryStore struct {
-	mu                sync.RWMutex
-	users             []UserCredentials
-	sessions          []memorySession
-	integrationTokens []memoryIntegrationToken
-	properties        []domain.Property
-	workRequests      []domain.WorkRequest
-	attachments       []domain.Attachment
-	invites           []memoryWorkRequestInvite
-	emailOutbox       []domain.EmailNotification
-	guestEstimates    []domain.GuestEstimate
-	organizations     []domain.Organization
-	interests         []domain.OpportunityInterest
-	projects          []domain.Project
-	estimates         []domain.Estimate
-	changeOrders      []domain.ChangeOrder
-	warranties        []domain.ProjectWarranty
-	appointments      []domain.Appointment
-	invoices          []domain.Invoice
-	paymentAttempts   []domain.PaymentAttempt
-	paymentEvents     map[string]string
-	messages          []domain.ProjectMessage
-	completionClaims  []domain.ProjectCompletionClaim
-	workUpdates       []domain.ProjectWorkUpdate
-	memberships       []organizationMembership
+	mu                 sync.RWMutex
+	users              []UserCredentials
+	sessions           []memorySession
+	integrationTokens  []memoryIntegrationToken
+	properties         []domain.Property
+	workRequests       []domain.WorkRequest
+	attachments        []domain.Attachment
+	invites            []memoryWorkRequestInvite
+	emailOutbox        []domain.EmailNotification
+	guestEstimates     []domain.GuestEstimate
+	claimConfirmations []memoryClaimConfirmation
+	organizations      []domain.Organization
+	interests          []domain.OpportunityInterest
+	projects           []domain.Project
+	estimates          []domain.Estimate
+	changeOrders       []domain.ChangeOrder
+	warranties         []domain.ProjectWarranty
+	appointments       []domain.Appointment
+	invoices           []domain.Invoice
+	paymentAttempts    []domain.PaymentAttempt
+	paymentEvents      map[string]string
+	messages           []domain.ProjectMessage
+	completionClaims   []domain.ProjectCompletionClaim
+	workUpdates        []domain.ProjectWorkUpdate
+	memberships        []organizationMembership
 }
 
 type memorySession struct {

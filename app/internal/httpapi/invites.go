@@ -633,38 +633,6 @@ func (s *Server) handleGuestEstimateDecision(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, result)
 }
 
-func (s *Server) handleClaimGuestProject(w http.ResponseWriter, r *http.Request) {
-	contractorID, ok := requirePathValue(w, r, "contractorID")
-	if !ok {
-		return
-	}
-	_, tokenHash, ok := inviteTokenPath(w, r)
-	if !ok {
-		return
-	}
-	claim, err := s.store.ClaimGuestProject(r.Context(), store.ClaimGuestProjectInput{
-		ContractorUserID: contractorID,
-		TokenHash:        tokenHash,
-		Now:              time.Now().UTC(),
-	})
-	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrInviteNotFound), errors.Is(err, store.ErrInviteExpired), errors.Is(err, store.ErrInviteRevoked):
-			writeInviteStoreError(w, err)
-		case errors.Is(err, store.ErrEstimateUnavailable), errors.Is(err, store.ErrProjectNotFound):
-			writeError(w, http.StatusConflict, "project_not_ready", "the homeowner must approve this estimate before the project can be added")
-		case errors.Is(err, store.ErrForbidden):
-			writeError(w, http.StatusConflict, "project_already_claimed", "this contractor workspace has already been claimed")
-		case errors.Is(err, store.ErrInvalidInput):
-			writeError(w, http.StatusBadRequest, "invalid_claim", "this project invitation cannot be claimed")
-		default:
-			writeInternalError(w, r, "project_claim_failed", err)
-		}
-		return
-	}
-	writeJSON(w, http.StatusOK, claim)
-}
-
 func inviteTokenPath(w http.ResponseWriter, r *http.Request) (string, string, bool) {
 	token, ok := requirePathValue(w, r, "token")
 	if !ok {

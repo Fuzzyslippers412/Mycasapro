@@ -2402,32 +2402,6 @@ func TestGuestInviteEstimateFlow(t *testing.T) {
 		t.Fatalf("guest-created project change order mismatch: %+v", projectDetail.ChangeOrders)
 	}
 
-	claimReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/guest-contractor/invites/"+token+"/claim", nil)
-	claimResp := httptest.NewRecorder()
-	server.Handler.ServeHTTP(claimResp, claimReq)
-	if claimResp.Code != http.StatusOK {
-		t.Fatalf("claim guest project: got=%d body=%s", claimResp.Code, claimResp.Body.String())
-	}
-	contractorDashboardReq := httptest.NewRequest(http.MethodGet, "/api/v1/contractors/guest-contractor/dashboard", nil)
-	contractorDashboardResp := httptest.NewRecorder()
-	server.Handler.ServeHTTP(contractorDashboardResp, contractorDashboardReq)
-	if contractorDashboardResp.Code != http.StatusOK {
-		t.Fatalf("claimed contractor dashboard: got=%d body=%s", contractorDashboardResp.Code, contractorDashboardResp.Body.String())
-	}
-	var contractorDashboard domain.ContractorDashboard
-	if err := json.Unmarshal(contractorDashboardResp.Body.Bytes(), &contractorDashboard); err != nil {
-		t.Fatalf("unmarshal claimed contractor dashboard: %v", err)
-	}
-	if len(contractorDashboard.Organizations) != 1 || len(contractorDashboard.ActiveProjects) != 1 || contractorDashboard.ActiveProjects[0].Project.ID != decision.Project.ID {
-		t.Fatalf("claimed contractor workspace mismatch: %+v", contractorDashboard)
-	}
-	secondClaimReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/other-guest-contractor/invites/"+token+"/claim", nil)
-	secondClaimResp := httptest.NewRecorder()
-	server.Handler.ServeHTTP(secondClaimResp, secondClaimReq)
-	if secondClaimResp.Code != http.StatusConflict {
-		t.Fatalf("second contractor claimed guest project: got=%d body=%s", secondClaimResp.Code, secondClaimResp.Body.String())
-	}
-
 	dashboardReq := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/"+homeownerID+"/dashboard", nil)
 	dashboardResp := httptest.NewRecorder()
 	server.Handler.ServeHTTP(dashboardResp, dashboardReq)
