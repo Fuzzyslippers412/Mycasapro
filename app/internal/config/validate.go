@@ -5,10 +5,40 @@ import (
 	"fmt"
 	"net/mail"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
+var currencyCodePattern = regexp.MustCompile(`^[a-z]{3}$`)
+
 func (c Config) Validate() error {
+	paymentsProvider := c.PaymentsProvider
+	if paymentsProvider == "" {
+		paymentsProvider = "disabled"
+	}
+	stripeCurrency := c.StripeCurrency
+	if stripeCurrency == "" {
+		stripeCurrency = "usd"
+	}
+	if paymentsProvider != "disabled" && paymentsProvider != "stripe" {
+		return errors.New("APP_PAYMENTS_PROVIDER must be disabled or stripe")
+	}
+	if !currencyCodePattern.MatchString(stripeCurrency) {
+		return errors.New("APP_STRIPE_CURRENCY must be a lowercase three-letter currency code")
+	}
+	if paymentsProvider == "stripe" {
+		if !strings.HasPrefix(c.StripeSecretKey, "sk_") {
+			return errors.New("APP_STRIPE_SECRET_KEY is required when Stripe payments are enabled")
+		}
+		if !strings.HasPrefix(c.StripeWebhookSecret, "whsec_") {
+			return errors.New("APP_STRIPE_WEBHOOK_SECRET is required when Stripe payments are enabled")
+		}
+		if c.StripePublishableKey != "" && !strings.HasPrefix(c.StripePublishableKey, "pk_") {
+			return errors.New("APP_STRIPE_PUBLISHABLE_KEY must be a Stripe publishable key")
+		}
+	} else if c.StripeSecretKey != "" || c.StripePublishableKey != "" || c.StripeWebhookSecret != "" {
+		return errors.New("set APP_PAYMENTS_PROVIDER=stripe before configuring Stripe credentials")
+	}
 	if c.MailMode != "disabled" && c.MailMode != "smtp" {
 		return fmt.Errorf("APP_MAIL_MODE must be disabled or smtp")
 	}

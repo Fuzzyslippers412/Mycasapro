@@ -41,3 +41,29 @@ func TestSMTPConfigRequiresCompleteSecureSettings(t *testing.T) {
 		t.Fatal("unencrypted production SMTP should be rejected")
 	}
 }
+
+func TestStripeConfigRequiresCompleteCredentials(t *testing.T) {
+	cfg := Config{Env: "test", MailMode: "disabled", PaymentsProvider: "stripe", StripeCurrency: "usd"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Stripe should require its secret and webhook signing secret")
+	}
+	cfg.StripeSecretKey = "sk_test_example"
+	cfg.StripeWebhookSecret = "whsec_example"
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.StripeEnabled() {
+		t.Fatal("complete Stripe configuration should enable the provider")
+	}
+	cfg.StripeCurrency = "USD"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("currency codes must be normalized")
+	}
+}
+
+func TestDisabledPaymentsRejectDanglingSecrets(t *testing.T) {
+	cfg := Config{Env: "test", MailMode: "disabled", PaymentsProvider: "disabled", StripeCurrency: "usd", StripeSecretKey: "sk_test_example"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("disabled payments should reject partially active Stripe configuration")
+	}
+}
