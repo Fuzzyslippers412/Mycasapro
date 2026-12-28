@@ -1,4 +1,4 @@
-.PHONY: setup ensure-web-deps verify test test-app test-cli test-web build build-app build-cli build-web run-db stop-db run-app run-app-memory run-web local-up local-down
+.PHONY: setup ensure-web-deps verify test test-app test-cli test-web test-postgres test-e2e build build-app build-cli build-web run-db stop-db run-app run-app-memory run-web local-up local-down
 
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 
@@ -22,6 +22,9 @@ test-app:
 
 test-cli:
 	cd "$(ROOT)/cli" && go test ./...
+
+test-postgres:
+	sh "$(ROOT)/infra/test-postgres.sh"
 
 test-web:
 	$(MAKE) ensure-web-deps

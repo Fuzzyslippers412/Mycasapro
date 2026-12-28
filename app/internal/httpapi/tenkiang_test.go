@@ -13,7 +13,7 @@ import (
 )
 
 func TestTenkiangReadOnlyTokenLifecycle(t *testing.T) {
-	repository := store.NewMemoryStore()
+	repository := newTestStore(t)
 	homeowner, err := repository.CreateUser(context.Background(), store.CreateUserInput{
 		Email:        "family@example.com",
 		DisplayName:  "Tenkiang Family",

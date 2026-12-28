@@ -100,8 +100,8 @@ func (p *fakePaymentProvider) ParseWebhook(_ []byte, _ string) (paymentprovider.
 	return p.webhook, p.webhookErr
 }
 
-func newTestServer() *http.Server {
-	return newSecuredTestServer(testConfig(), store.NewMemoryStore())
+func newTestServer(t testing.TB) *http.Server {
+	return newSecuredTestServer(testConfig(), newTestStore(t))
 }
 
 func newSecuredTestServer(cfg config.Config, repository store.Store) *http.Server {
@@ -125,8 +125,8 @@ func secureTestServer(server *http.Server) *http.Server {
 	return server
 }
 
-func newRawTestServer() *http.Server {
-	return NewServerWithStore(testConfig(), store.NewMemoryStore())
+func newRawTestServer(t testing.TB) *http.Server {
+	return NewServerWithStore(testConfig(), newTestStore(t))
 }
 
 func testConfig() config.Config {
@@ -189,7 +189,7 @@ func awardOpportunityForTest(t *testing.T, server *http.Server, homeownerID stri
 }
 
 func TestRegisterCurrentUserAndLogout(t *testing.T) {
-	server := newRawTestServer()
+	server := newRawTestServer(t)
 	registerBody := `{
 		"display_name":"Amina Diallo",
 		"email":"amina@example.com",
@@ -236,7 +236,7 @@ func TestRegisterCurrentUserAndLogout(t *testing.T) {
 }
 
 func TestScopedRoutesRequireMatchingAuthenticatedUser(t *testing.T) {
-	server := newRawTestServer()
+	server := newRawTestServer(t)
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/usr-private/dashboard", nil)
 	resp := httptest.NewRecorder()
 	server.Handler.ServeHTTP(resp, req)
@@ -246,7 +246,7 @@ func TestScopedRoutesRequireMatchingAuthenticatedUser(t *testing.T) {
 }
 
 func TestContractorPaymentOnboardingCreatesAndRefreshesConnectedAccount(t *testing.T) {
-	repository := store.NewMemoryStore()
+	repository := newTestStore(t)
 	organization, err := repository.CreateOrganization(context.Background(), store.CreateOrganizationInput{
 		ContractorUserID: "contractor-payments",
 		Name:             "Bodhan Home Services",
@@ -316,7 +316,7 @@ func TestContractorPaymentOnboardingCreatesAndRefreshesConnectedAccount(t *testi
 func TestHomeownerInvoiceCheckoutUsesExactOutstandingBalanceAndReusesSession(t *testing.T) {
 	now := time.Now().UTC()
 	repository := &checkoutTestStore{
-		Store: store.NewMemoryStore(),
+		Store: newTestStore(t),
 		preparation: store.InvoiceCheckoutPreparation{
 			Attempt: domain.PaymentAttempt{
 				ID: "pat-invoice", InvoiceID: "inv-invoice", ProjectID: "proj-invoice",
@@ -369,7 +369,7 @@ func TestHomeownerInvoiceCheckoutUsesExactOutstandingBalanceAndReusesSession(t *
 
 func TestStripeWebhookAppliesOnlyVerifiedProviderEvent(t *testing.T) {
 	now := time.Now().UTC()
-	repository := &webhookTestStore{Store: store.NewMemoryStore()}
+	repository := &webhookTestStore{Store: newTestStore(t)}
 	provider := &fakePaymentProvider{webhook: paymentprovider.WebhookEvent{
 		ID: "evt_verified", Type: paymentprovider.EventPaymentIntentSucceeded,
 		ProviderPaymentID: "pi_verified", AmountCents: 24500, Currency: "usd", OccurredAt: now,
@@ -406,7 +406,7 @@ func TestStripeWebhookRejectsInvalidSignatureAndIgnoresUnrelatedEvents(t *testin
 	cfg.StripeSecretKey = "sk_test_example"
 	cfg.StripeWebhookSecret = "whsec_example"
 
-	repository := &webhookTestStore{Store: store.NewMemoryStore()}
+	repository := &webhookTestStore{Store: newTestStore(t)}
 	invalidProvider := &fakePaymentProvider{webhookErr: errors.New("invalid signature")}
 	server := NewServerWithPaymentProvider(cfg, repository, filestore.NewMemoryStore(), invalidProvider)
 	request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/stripe", bytes.NewBufferString(`{"id":"bad"}`))
@@ -417,7 +417,7 @@ func TestStripeWebhookRejectsInvalidSignatureAndIgnoresUnrelatedEvents(t *testin
 		t.Fatalf("invalid signature should not reach store: got=%d calls=%d body=%s", response.Code, repository.calls, response.Body.String())
 	}
 
-	repository = &webhookTestStore{Store: store.NewMemoryStore()}
+	repository = &webhookTestStore{Store: newTestStore(t)}
 	ignoredProvider := &fakePaymentProvider{webhook: paymentprovider.WebhookEvent{ID: "evt_other", Type: "account.updated", OccurredAt: time.Now().UTC()}}
 	server = NewServerWithPaymentProvider(cfg, repository, filestore.NewMemoryStore(), ignoredProvider)
 	request = httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/stripe", bytes.NewBufferString(`{"id":"evt_other"}`))
@@ -430,7 +430,7 @@ func TestStripeWebhookRejectsInvalidSignatureAndIgnoresUnrelatedEvents(t *testin
 }
 
 func TestLoginRateLimit(t *testing.T) {
-	server := newRawTestServer()
+	server := newRawTestServer(t)
 	body := `{"email":"nobody@example.com","password":"wrong-password"}`
 
 	for attempt := 0; attempt < loginRateLimitAttempts; attempt++ {
@@ -461,7 +461,7 @@ func TestLoginRateLimit(t *testing.T) {
 }
 
 func TestRegisterRateLimit(t *testing.T) {
-	server := newRawTestServer()
+	server := newRawTestServer(t)
 	body := `{"display_name":"Amina Diallo","email":"amina-rate@example.com","password":"correct-horse-battery","role":"homeowner"}`
 
 	for attempt := 0; attempt < registerRateLimitAttempts; attempt++ {
@@ -492,7 +492,7 @@ func TestRegisterRateLimit(t *testing.T) {
 }
 
 func TestGuestInviteMutationRateLimit(t *testing.T) {
-	server := newRawTestServer()
+	server := newRawTestServer(t)
 	path := "/api/v1/invites/private-token/messages"
 
 	for attempt := 0; attempt < inviteRateLimitAttempts; attempt++ {
@@ -540,7 +540,7 @@ func TestGuestInviteMutationRateLimit(t *testing.T) {
 }
 
 func TestHealthRoute(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	resp := httptest.NewRecorder()
@@ -568,7 +568,7 @@ func (failingHealthStore) Ping(context.Context) error {
 }
 
 func TestHealthRouteFailsWhenStoreIsUnavailable(t *testing.T) {
-	repository := store.NewMemoryStore()
+	repository := newTestStore(t)
 	server := NewServerWithStore(testConfig(), failingHealthStore{Store: repository})
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	resp := httptest.NewRecorder()
@@ -587,7 +587,7 @@ func (f failingDashboardStore) GetHomeownerDashboard(context.Context, string) (d
 }
 
 func TestRequestsIncludeRequestIDHeader(t *testing.T) {
-	server := newRawTestServer()
+	server := newRawTestServer(t)
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	resp := httptest.NewRecorder()
 
@@ -600,7 +600,7 @@ func TestRequestsIncludeRequestIDHeader(t *testing.T) {
 }
 
 func TestInternalErrorsAreSanitized(t *testing.T) {
-	server := newSecuredTestServer(testConfig(), failingDashboardStore{Store: store.NewMemoryStore()})
+	server := newSecuredTestServer(testConfig(), failingDashboardStore{Store: newTestStore(t)})
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/homeowner-1/dashboard", nil)
 	resp := httptest.NewRecorder()
 
@@ -618,7 +618,7 @@ func TestInternalErrorsAreSanitized(t *testing.T) {
 }
 
 func TestMetaRoute(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/meta", nil)
 	resp := httptest.NewRecorder()
@@ -650,7 +650,7 @@ func TestMetaRoute(t *testing.T) {
 func TestMetaReportsEmailDeliveryCapability(t *testing.T) {
 	cfg := testConfig()
 	cfg.MailMode = "smtp"
-	server := newSecuredTestServer(cfg, store.NewMemoryStore())
+	server := newSecuredTestServer(cfg, newTestStore(t))
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/meta", nil)
 	resp := httptest.NewRecorder()
 	server.Handler.ServeHTTP(resp, req)
@@ -669,7 +669,7 @@ func TestMetaReportsEmailDeliveryCapability(t *testing.T) {
 }
 
 func TestEmailInvitationQueuesDurableDelivery(t *testing.T) {
-	repository := store.NewMemoryStore()
+	repository := newTestStore(t)
 	cfg := testConfig()
 	cfg.MailMode = "smtp"
 	server := newSecuredTestServer(cfg, repository)
@@ -727,7 +727,7 @@ func TestEmailInvitationQueuesDurableDelivery(t *testing.T) {
 }
 
 func TestEmailInvitationRequiresConfiguredDelivery(t *testing.T) {
-	repository := store.NewMemoryStore()
+	repository := newTestStore(t)
 	server := newSecuredTestServer(testConfig(), repository)
 	ctx := context.Background()
 	property, err := repository.CreateProperty(ctx, store.CreatePropertyInput{
@@ -761,7 +761,7 @@ func TestEmailInvitationRequiresConfiguredDelivery(t *testing.T) {
 }
 
 func TestCreatePropertyAndDashboardFlow(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 	homeownerID := "homeowner-1"
 
 	propertyBody := `{
@@ -834,7 +834,7 @@ func TestCreatePropertyAndDashboardFlow(t *testing.T) {
 }
 
 func TestCreateWorkRequestRequiresOwnedProperty(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 
 	body := `{
 		"property_id":"prop-missing",
@@ -855,7 +855,7 @@ func TestCreateWorkRequestRequiresOwnedProperty(t *testing.T) {
 }
 
 func TestListPropertiesEmptyState(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/homeowner-empty/properties", nil)
 	resp := httptest.NewRecorder()
@@ -877,7 +877,7 @@ func TestListPropertiesEmptyState(t *testing.T) {
 }
 
 func TestHomeownerControlsMarketplaceVisibilityAndAwards(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 	homeownerID := "homeowner-3"
 	contractorID := "contractor-1"
 
@@ -988,7 +988,7 @@ func TestHomeownerControlsMarketplaceVisibilityAndAwards(t *testing.T) {
 }
 
 func TestHomeownerProjectDetailAfterConversion(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 	homeownerID := "homeowner-4"
 	contractorID := "contractor-4"
 
@@ -1066,7 +1066,7 @@ func TestHomeownerProjectDetailAfterConversion(t *testing.T) {
 }
 
 func TestEstimateWorkflowRoutes(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 	homeownerID := "homeowner-5"
 	contractorID := "contractor-5"
 
@@ -1581,7 +1581,7 @@ func TestEstimateWorkflowRoutes(t *testing.T) {
 }
 
 func TestProjectMessageRoutesRespectVisibility(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 	homeownerID := "homeowner-6"
 	contractorID := "contractor-6"
 
@@ -1707,7 +1707,7 @@ func TestProjectMessageRoutesRespectVisibility(t *testing.T) {
 }
 
 func TestWorkRequestAttachmentUploadAndDownload(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 	homeownerID := "homeowner-attachments"
 
 	propertyReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/properties", bytes.NewBufferString(`{
@@ -1892,7 +1892,7 @@ func TestWorkRequestAttachmentUploadAndDownload(t *testing.T) {
 }
 
 func TestGuestInviteEstimateFlow(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 	homeownerID := "homeowner-invite"
 
 	propertyReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/properties", bytes.NewBufferString(`{
