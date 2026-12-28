@@ -167,57 +167,19 @@ with open('/tmp/mycasapro-smoke-private-dashboard.json', encoding='utf-8') as ha
 assert dashboard['summary']['available_request_count'] == 0
 PY
 
-curl -fsS -X PATCH \
+# Requests are shared by private invitation only.
+publish_status="$(curl -sS -o /tmp/mycasapro-smoke-publish.json -w '%{http_code}' -X PATCH \
   -b /tmp/mycasapro-smoke-cookies.txt \
   -H 'Content-Type: application/json' \
   --data '{"visibility":"qualified_marketplace"}' \
-  "http://127.0.0.1:$MYCASAPRO_PORT/api/v1/homeowners/$homeowner_id/work-requests/$request_id/visibility" \
-  >/tmp/mycasapro-smoke-published-request.json
-curl -fsS \
-  -b /tmp/mycasapro-smoke-contractor-cookies.txt \
-  "http://127.0.0.1:$MYCASAPRO_PORT/api/v1/contractors/$contractor_id/dashboard" \
-  >/tmp/mycasapro-smoke-marketplace-dashboard.json
-python3 - <<'PY'
-import json
-with open('/tmp/mycasapro-smoke-marketplace-dashboard.json', encoding='utf-8') as handle:
-    raw = handle.read()
-dashboard = json.loads(raw)
-assert dashboard['summary']['available_request_count'] == 1
-assert '123 Private Test Lane' not in raw
-assert 'postal_code' not in raw
-assert dashboard['available_requests'][0]['work_request']['attachments'] == []
-PY
-
-curl -fsS \
+  "http://127.0.0.1:$MYCASAPRO_PORT/api/v1/homeowners/$homeowner_id/work-requests/$request_id/visibility")"
+test "$publish_status" = "409"
+interest_status="$(curl -sS -o /tmp/mycasapro-smoke-interest.json -w '%{http_code}' \
   -b /tmp/mycasapro-smoke-contractor-cookies.txt \
   -H 'Content-Type: application/json' \
   --data '{"message":"Available to inspect this week."}' \
-  "http://127.0.0.1:$MYCASAPRO_PORT/api/v1/contractors/$contractor_id/organizations/$organization_id/opportunities/$request_id/interest" \
-  >/tmp/mycasapro-smoke-interest.json
-interest_id="$(python3 - <<'PY'
-import json
-with open('/tmp/mycasapro-smoke-interest.json', encoding='utf-8') as handle:
-    print(json.load(handle)['id'])
-PY
-)"
-
-curl -fsS \
-  -b /tmp/mycasapro-smoke-cookies.txt \
-  -H 'Content-Type: application/json' \
-  --data "{\"interest_id\":\"$interest_id\"}" \
-  "http://127.0.0.1:$MYCASAPRO_PORT/api/v1/homeowners/$homeowner_id/work-requests/$request_id/awards" \
-  >/tmp/mycasapro-smoke-project.json
-curl -fsS \
-  -b /tmp/mycasapro-smoke-contractor-cookies.txt \
-  "http://127.0.0.1:$MYCASAPRO_PORT/api/v1/contractors/$contractor_id/dashboard" \
-  >/tmp/mycasapro-smoke-awarded-dashboard.json
-python3 - <<'PY'
-import json
-with open('/tmp/mycasapro-smoke-awarded-dashboard.json', encoding='utf-8') as handle:
-    dashboard = json.load(handle)
-assert dashboard['summary']['available_request_count'] == 0
-assert dashboard['summary']['active_project_count'] == 1
-PY
+  "http://127.0.0.1:$MYCASAPRO_PORT/api/v1/contractors/$contractor_id/organizations/$organization_id/opportunities/$request_id/interest")"
+test "$interest_status" = "409"
 
 curl -fsS \
   -b /tmp/mycasapro-smoke-cookies.txt \
@@ -332,24 +294,24 @@ assert task['messages'][1]['author_label'] == 'Bodhan Handyman'
 assert all('author_user_id' not in message and 'project_id' not in message for message in task['messages'])
 PY
 
-curl -fsS \
+# Holding the link is not enough to take over the job. The appliance has no email, so the claim is refused.
+claim_status="$(curl -sS -o /tmp/mycasapro-smoke-guest-claim.json -w '%{http_code}' \
   -b /tmp/mycasapro-smoke-contractor-cookies.txt \
   -X POST \
-  "http://127.0.0.1:$MYCASAPRO_PORT/api/v1/contractors/$contractor_id/invites/$guest_token/claim" \
-  >/tmp/mycasapro-smoke-guest-claim.json
+  "http://127.0.0.1:$MYCASAPRO_PORT/api/v1/contractors/$contractor_id/invites/$guest_token/claim")"
+test "$claim_status" = "503"
+# Give the test contractor access directly, so invoicing can be checked too.
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -q -U mycasapro -d mycasapro -c \
+  "insert into organization_members (organization_id, user_id, role, created_at) select contractor_org_id, '$contractor_id', 'contractor_admin', now() from projects where id='$guest_project_id'"
 curl -fsS \
   -b /tmp/mycasapro-smoke-contractor-cookies.txt \
   "http://127.0.0.1:$MYCASAPRO_PORT/api/v1/contractors/$contractor_id/dashboard" \
   >/tmp/mycasapro-smoke-claimed-dashboard.json
 python3 - <<'PY'
 import json
-with open('/tmp/mycasapro-smoke-guest-claim.json', encoding='utf-8') as handle:
-    claim = json.load(handle)
 with open('/tmp/mycasapro-smoke-claimed-dashboard.json', encoding='utf-8') as handle:
     dashboard = json.load(handle)
-assert claim['organization']['kind'] == 'contractor'
-assert claim['project']['status'] == 'approved'
-assert dashboard['summary']['active_project_count'] == 2
+assert dashboard['summary']['active_project_count'] == 1
 PY
 
 curl -fsS \
@@ -555,8 +517,12 @@ print(claim['id'])
 PY
 )"
 python3 - <<'PY'
-from pathlib import Path
-Path('/tmp/mycasapro-smoke-guest-completion.png').write_bytes(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRguest')
+import struct, zlib
+def chunk(kind, data):
+    return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+picture = chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(b'\x00\x36\x57\x47')) + chunk(b'IEND', b'')
+with open('/tmp/mycasapro-smoke-guest-completion.png', 'wb') as handle:
+    handle.write(b'\x89PNG\r\n\x1a\n' + picture)
 PY
 curl -fsS \
   -F 'file=@/tmp/mycasapro-smoke-guest-completion.png;type=image/png' \
@@ -621,8 +587,12 @@ PY
 )"
 
 python3 - <<'PY'
-from pathlib import Path
-Path('/tmp/mycasapro-smoke-completion.png').write_bytes(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR')
+import struct, zlib
+def chunk(kind, data):
+    return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+picture = chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(b'\x00\x36\x57\x47')) + chunk(b'IEND', b'')
+with open('/tmp/mycasapro-smoke-completion.png', 'wb') as handle:
+    handle.write(b'\x89PNG\r\n\x1a\n' + picture)
 PY
 curl -fsS \
   -b /tmp/mycasapro-smoke-contractor-cookies.txt \
@@ -721,4 +691,4 @@ assert any(event['event_type'] == 'change_order_approved' for event in detail['t
 assert any(event['event_type'] == 'warranty_issued' for event in detail['timeline'])
 PY
 
-echo "MyCasaPro appliance smoke test passed, including marketplace, guest award, contractor claim, private-link messaging, visit rescheduling, explicit work start, blocker recovery, signed-off change orders, approved-scope invoicing, payment history, progress history, evidence-backed completion, and durable warranty records."
+echo "MyCasaPro appliance smoke test passed, including closed open requests, guest award, refused claim without email, private-link messaging, visit rescheduling, explicit work start, blocker recovery, signed-off change orders, approved-scope invoicing, payment history, progress history, evidence-backed completion, and durable warranty records."

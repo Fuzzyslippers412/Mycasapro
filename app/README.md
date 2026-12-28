@@ -19,7 +19,7 @@ Go monolith for the home maintenance product.
 - contractor APIs for:
   - organization creation and listing
   - dashboard summary aggregation
-  - redacted marketplace opportunities and organization-scoped interest
+  - redacted opportunities and organization-scoped interest (switched off; see below)
 - awarded-contractor attachment access with server-side authorization
 - shared project workflows for estimates, homeowner-confirmed appointment proposals, explicit change orders, evidence-backed completion sign-off, durable warranties, invoices, payments, and messages
 - PostgreSQL migrations for:
@@ -111,7 +111,8 @@ The example environment file is `app/.env.example`.
 - `GET /api/v1/contractors/{contractorID}/organizations/{organizationID}/payment-account`
 - `POST /api/v1/contractors/{contractorID}/organizations/{organizationID}/payment-account/onboarding`
 - `POST /api/v1/contractors/{contractorID}/organizations/{organizationID}/opportunities/{workRequestID}/interest`
-- `POST /api/v1/contractors/{contractorID}/invites/{token}/claim`
+- `POST /api/v1/contractors/{contractorID}/invites/{token}/claim` (emails a confirmation link)
+- `POST /api/v1/contractors/{contractorID}/claims/confirm`
 - `POST /api/v1/contractors/{contractorID}/projects/{projectID}/appointments`
 - `POST /api/v1/homeowners/{homeownerID}/projects/{projectID}/appointments/{appointmentID}/approve`
 - `POST /api/v1/homeowners/{homeownerID}/projects/{projectID}/appointments/{appointmentID}/decline`
@@ -130,13 +131,15 @@ The example environment file is `app/.env.example`.
 - `POST /api/v1/homeowners/{homeownerID}/projects/{projectID}/completion-claims/{claimID}/accept`
 - `POST /api/v1/homeowners/{homeownerID}/projects/{projectID}/completion-claims/{claimID}/reject`
 
-Attachment uploads accept up to five files per repair request. Supported formats are JPEG, PNG, WebP, HEIC, and PDF, with a 10 MB limit per file. File bytes are stored under opaque keys with private permissions; access always passes through an authenticated API route.
+Attachment uploads accept up to five files per repair request. Supported formats are JPEG, PNG, WebP, HEIC, and PDF, with a 10 MB limit per file. File bytes are stored under opaque keys with private permissions; access always passes through an authenticated API route. Camera and location metadata is removed from JPEG, PNG, and WebP files on upload, and again when an older file is sent to a guest. HEIC and PDF files are withheld from guests until award.
 
 Invitation tokens contain 256 bits of randomness. Only their SHA-256 hashes are stored. Public invitation responses omit the street address and homeowner identifiers, attachment access remains token-scoped, and request logs redact tokens. Initial estimate links expire after seven days unless revoked earlier. Approval extends only the selected contractor's project link to 90 days and revokes every competing link. Public invitation writes are rate-limited by the client and hashed token; one abused link cannot consume another link's allowance, and status reads remain available.
 
-Approving a guest estimate is transactional: it creates an external contractor record, creates an approved project, copies the accepted line items into the shared project ledger, converts the repair request, rejects competing responses, and revokes competing links. The selected private link remains available so the contractor can see the homeowner's decision without creating an account. If that contractor creates or signs in to an account, the same link can claim the approved project exactly once and attach it to the contractor work desk.
+Approving a guest estimate is transactional: it creates an external contractor record, creates an approved project, copies the accepted line items into the shared project ledger, converts the repair request, rejects competing responses, and revokes competing links. The selected private link remains available so the contractor can see the homeowner's decision without creating an account. To move the project into an account, the contractor confirms through a one-time link sent to the email on the estimate. The private link is revoked when the claim completes.
 
-Work requests default to `private`. A homeowner may publish a request as `qualified_marketplace`; the contractor dashboard then receives an approximate location and no attachments. Contractors can express interest, but only a homeowner award can create a project and grant the selected organization access to the full property and request files.
+Approving a project estimate marks the other open or approved estimates `superseded`. New estimates are refused once work starts, and work cannot start without an approved estimate.
+
+Work requests default to `private`. Publishing as `qualified_marketplace`, listing opportunities, and expressing interest are refused with `open_requests_disabled` until credentials can be checked. Only a homeowner award can create a project and grant the selected organization access to the full property and request files.
 
 Creating an appointment produces a proposal, not a confirmed visit. Only the homeowner can approve or decline that proposal. Approval moves eligible projects to `scheduled`. Either party may cancel an active proposal or confirmed visit, with the reason and time preserved separately from the original confirmation. A project returns to `approved` when its last future confirmed visit is cancelled, making the need for a replacement time explicit.
 

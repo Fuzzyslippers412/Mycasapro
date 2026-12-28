@@ -23,7 +23,7 @@ This topology is intentionally operable on one Linux server. It is not horizonta
 ## Required production checks before DNS cutover
 
 - production-mode cookie, same-origin, and CORS verification
-- database migrations through `000009_email_outbox`
+- database migrations through `000028_guest_claim_confirmations`
 - private attachment authorization tests
 - invitation-token log redaction verification
 - off-server backup and restore rehearsal
