@@ -25,8 +25,17 @@ func TestExpiredCheckoutCanBeStartedAgain(t *testing.T) {
 	organizationID, projectID := j.openAward()
 	estimateID := j.estimate(projectID, 10000).text("id")
 	j.must(&j.home, "POST", j.homePath("/projects/"+projectID+"/estimates/"+estimateID+"/approve"), nil)
+	ready := func() bool {
+		return j.must(&j.home, "GET", j.homePath("/projects/"+projectID), nil).json["online_payment_ready"].(bool)
+	}
+	if ready() {
+		t.Fatal("online payment offered before the contractor finished setup")
+	}
 	j.must(&j.pro, "POST", j.proPath("/organizations/"+organizationID+"/payment-account/onboarding"), map[string]any{})
 	invoiceID := j.invoice(projectID, estimateID, 10000).text("id")
+	if !ready() {
+		t.Fatal("online payment missing after setup")
+	}
 	checkout := j.homePath("/projects/" + projectID + "/invoices/" + invoiceID + "/checkout")
 
 	first := j.must(&j.home, "POST", checkout, nil).text("id")

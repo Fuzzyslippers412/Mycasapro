@@ -575,6 +575,8 @@ type ProjectDetail struct {
 	ChangeOrders     []ChangeOrder            `json:"change_orders"`
 	Warranties       []ProjectWarranty        `json:"warranties"`
 	Timeline         []ProjectTimelineEvent   `json:"timeline"`
+	// OnlinePaymentReady is true only when this installation and this contractor can both take online payments.
+	OnlinePaymentReady bool `json:"online_payment_ready"`
 }
 
 type IntegrationToken struct {

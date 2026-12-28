@@ -499,6 +499,7 @@ type Store interface {
 	ListProjectsForHomeowner(context.Context, string) ([]domain.ProjectWorkspaceItem, error)
 	ListProjectsForContractor(context.Context, string) ([]domain.ProjectWorkspaceItem, error)
 	GetProjectDetailForHomeowner(context.Context, string, string) (domain.ProjectDetail, error)
+	OrganizationPaymentReady(context.Context, string) (bool, error)
 	GetProjectDetailForContractor(context.Context, string, string) (domain.ProjectDetail, error)
 	CreateEstimate(context.Context, CreateEstimateInput) (domain.Estimate, error)
 	ApproveEstimate(context.Context, string, string, string) (domain.Estimate, error)

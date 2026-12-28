@@ -844,6 +844,13 @@ func (s *Server) handleGetHomeownerProject(w http.ResponseWriter, r *http.Reques
 		}
 		return
 	}
+	if s.cfg.StripeEnabled() {
+		project.OnlinePaymentReady, err = s.store.OrganizationPaymentReady(r.Context(), project.Item.Project.ContractorOrgID)
+		if err != nil {
+			writeInternalError(w, r, "project_unavailable", err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, project)
 }
 
