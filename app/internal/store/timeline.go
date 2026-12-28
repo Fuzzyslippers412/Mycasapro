@@ -44,13 +44,25 @@ func buildSyntheticTimeline(item domain.ProjectWorkspaceItem, estimates []domain
 			CreatedAt:   sentAt,
 		})
 
-		if estimate.Status == domain.EstimateStatusApproved && estimate.DecidedAt != nil {
+		// A replaced estimate that was approved first keeps its approval on record.
+		replaced := estimate.Status == domain.EstimateStatusSuperseded && estimate.DecidedAt != nil
+		if estimate.DecidedAt != nil && (estimate.Status == domain.EstimateStatusApproved || replaced && estimate.DecidedAt.Before(estimate.UpdatedAt)) {
 			events = append(events, domain.ProjectTimelineEvent{
 				ID:          estimate.ID + "-approved",
 				EventType:   "estimate_approved",
 				Title:       "Estimate approved",
 				Description: defaultEstimateDecisionDescription(estimate.Notes, "Homeowner approved the estimate and unlocked the next project step."),
 				CreatedAt:   *estimate.DecidedAt,
+			})
+		}
+
+		if replaced {
+			events = append(events, domain.ProjectTimelineEvent{
+				ID:          estimate.ID + "-superseded",
+				EventType:   "estimate_superseded",
+				Title:       "Estimate replaced",
+				Description: "Homeowner approved a different estimate for this project.",
+				CreatedAt:   estimate.UpdatedAt,
 			})
 		}
 

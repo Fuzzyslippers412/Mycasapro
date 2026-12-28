@@ -685,13 +685,14 @@ func (s *PostgresStore) CreateEstimate(ctx context.Context, input CreateEstimate
 	}
 	defer rollback(tx)
 
-	var projectID string
+	var projectID, projectStatus string
 	var contractorOrgID sql.NullString
 	if err := tx.QueryRowContext(ctx, `
-		select id, contractor_org_id
+		select id, contractor_org_id, status
 		from projects
 		where id = $1
-	`, strings.TrimSpace(input.ProjectID)).Scan(&projectID, &contractorOrgID); err != nil {
+		for update
+	`, strings.TrimSpace(input.ProjectID)).Scan(&projectID, &contractorOrgID, &projectStatus); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.Estimate{}, ErrProjectNotFound
 		}
@@ -710,6 +711,9 @@ func (s *PostgresStore) CreateEstimate(ctx context.Context, input CreateEstimate
 	}
 	if !membershipExists {
 		return domain.Estimate{}, ErrForbidden
+	}
+	if !projectAcceptsEstimates(domain.ProjectStatus(projectStatus)) {
+		return domain.Estimate{}, ErrProjectUnavailable
 	}
 
 	total := int64(0)
@@ -1268,13 +1272,14 @@ func (s *PostgresStore) decideEstimate(ctx context.Context, homeownerUserID stri
 	}
 	defer rollback(tx)
 
-	var ownerID string
+	var ownerID, projectStatus string
 	if err := tx.QueryRowContext(ctx, `
-		select p.homeowner_user_id
+		select p.homeowner_user_id, pr.status
 		from projects pr
 		join properties p on p.id = pr.property_id
 		where pr.id = $1
-	`, strings.TrimSpace(projectID)).Scan(&ownerID); err != nil {
+		for update of pr
+	`, strings.TrimSpace(projectID)).Scan(&ownerID, &projectStatus); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.Estimate{}, ErrProjectNotFound
 		}
@@ -1299,8 +1304,16 @@ func (s *PostgresStore) decideEstimate(ctx context.Context, homeownerUserID stri
 	if domain.EstimateStatus(currentStatus) != domain.EstimateStatusSent {
 		return domain.Estimate{}, ErrEstimateUnavailable
 	}
+	if status == domain.EstimateStatusApproved && !projectAcceptsEstimates(domain.ProjectStatus(projectStatus)) {
+		return domain.Estimate{}, ErrEstimateUnavailable
+	}
 
 	now := time.Now().UTC()
+	if status == domain.EstimateStatusApproved {
+		if err := supersedeEstimatesUsing(ctx, tx, strings.TrimSpace(projectID), strings.TrimSpace(estimateID), now); err != nil {
+			return domain.Estimate{}, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `
 		update estimates
 		set status = $2, updated_at = $3, decided_at = $3
@@ -1310,11 +1323,19 @@ func (s *PostgresStore) decideEstimate(ctx context.Context, homeownerUserID stri
 	}
 
 	if status == domain.EstimateStatusApproved {
+		upcoming, err := hasUpcomingVisitUsing(ctx, tx, strings.TrimSpace(projectID), now)
+		if err != nil {
+			return domain.Estimate{}, err
+		}
+		nextStatus := domain.ProjectStatusApproved
+		if upcoming {
+			nextStatus = domain.ProjectStatusScheduled
+		}
 		if _, err := tx.ExecContext(ctx, `
 			update projects
 			set status = $2
 			where id = $1
-		`, strings.TrimSpace(projectID), string(domain.ProjectStatusApproved)); err != nil {
+		`, strings.TrimSpace(projectID), string(nextStatus)); err != nil {
 			return domain.Estimate{}, err
 		}
 	}

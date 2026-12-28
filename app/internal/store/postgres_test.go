@@ -68,9 +68,9 @@ func TestPostgresStoreCreateEstimate(t *testing.T) {
 	repo := NewPostgresStore(db)
 
 	mock.ExpectBegin()
-	mock.ExpectQuery("select id, contractor_org_id from projects").
+	mock.ExpectQuery("select id, contractor_org_id, status from projects").
 		WithArgs("proj-2").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "contractor_org_id"}).AddRow("proj-2", "org-2"))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "contractor_org_id", "status"}).AddRow("proj-2", "org-2", string(domain.ProjectStatusDraft)))
 	mock.ExpectQuery("select exists \\(").
 		WithArgs("org-2", "contractor-2").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))

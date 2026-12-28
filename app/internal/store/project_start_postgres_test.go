@@ -24,6 +24,7 @@ func TestPostgresStoreStartsContractorProject(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"id", "property_id", "work_request_id", "contractor_org_id", "title", "status", "created_at", "started_at"}).
 			AddRow("proj-1", "prop-1", "req-1", "org-1", "Replace locks", string(domain.ProjectStatusScheduled), now.Add(-time.Hour), nil))
 	mock.ExpectQuery("select exists").WithArgs("org-1", "contractor-1").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+	mock.ExpectQuery("select exists\\(select 1 from estimates").WithArgs("proj-1", string(domain.EstimateStatusApproved)).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 	mock.ExpectExec("update projects set status").WithArgs("proj-1", string(domain.ProjectStatusInProgress), now).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -55,6 +56,7 @@ func TestPostgresStoreStartsGuestProject(t *testing.T) {
 	mock.ExpectQuery("select pr.id, pr.property_id").WithArgs("invite-1", string(domain.GuestEstimateStatusApproved)).WillReturnRows(sqlmock.NewRows([]string{
 		"id", "property_id", "work_request_id", "contractor_org_id", "title", "status", "created_at", "started_at",
 	}).AddRow("proj-1", "prop-1", "req-1", "org-1", "Replace locks", string(domain.ProjectStatusApproved), now.Add(-time.Hour), nil))
+	mock.ExpectQuery("select exists\\(select 1 from estimates").WithArgs("proj-1", string(domain.EstimateStatusApproved)).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 	mock.ExpectExec("update projects set status").WithArgs("proj-1", string(domain.ProjectStatusInProgress), now).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 

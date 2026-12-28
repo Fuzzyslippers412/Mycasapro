@@ -67,8 +67,8 @@ func (s *PostgresStore) DecideAppointment(ctx context.Context, input DecideAppoi
 	`, appointment.ID, string(input.Decision), strings.TrimSpace(input.DecisionNote), now); err != nil {
 		return domain.Appointment{}, err
 	}
-	if input.Decision == domain.AppointmentStatusScheduled &&
-		(domain.ProjectStatus(projectStatus) == domain.ProjectStatusDraft || domain.ProjectStatus(projectStatus) == domain.ProjectStatusApproved) {
+	// A visit before the quote is approved leaves the project a draft, so work cannot start.
+	if input.Decision == domain.AppointmentStatusScheduled && domain.ProjectStatus(projectStatus) == domain.ProjectStatusApproved {
 		if _, err := tx.ExecContext(ctx, `update projects set status=$2 where id=$1`, strings.TrimSpace(input.ProjectID), string(domain.ProjectStatusScheduled)); err != nil {
 			return domain.Appointment{}, err
 		}

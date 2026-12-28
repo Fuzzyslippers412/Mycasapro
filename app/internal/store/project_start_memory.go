@@ -29,7 +29,7 @@ func (s *MemoryStore) StartProjectWork(_ context.Context, input StartProjectWork
 		if !s.userBelongsToOrganizationLocked(input.ContractorUserID, project.ContractorOrgID) {
 			return domain.Project{}, ErrForbidden
 		}
-		return startProjectWork(project, now)
+		return startProjectWork(project, s.hasApprovedEstimateLocked(project.ID), now)
 	}
 	return domain.Project{}, ErrProjectNotFound
 }
@@ -56,7 +56,7 @@ func (s *MemoryStore) StartGuestProjectWork(_ context.Context, input StartGuestP
 		}
 		for index := range s.projects {
 			if s.projects[index].ID == estimate.AwardedProjectID {
-				return startProjectWork(&s.projects[index], now)
+				return startProjectWork(&s.projects[index], s.hasApprovedEstimateLocked(s.projects[index].ID), now)
 			}
 		}
 		break
@@ -64,7 +64,7 @@ func (s *MemoryStore) StartGuestProjectWork(_ context.Context, input StartGuestP
 	return domain.Project{}, ErrProjectUnavailable
 }
 
-func startProjectWork(project *domain.Project, now time.Time) (domain.Project, error) {
+func startProjectWork(project *domain.Project, hasApprovedEstimate bool, now time.Time) (domain.Project, error) {
 	if project.Status == domain.ProjectStatusInProgress {
 		if project.StartedAt == nil {
 			startedAt := now.UTC()
@@ -72,7 +72,7 @@ func startProjectWork(project *domain.Project, now time.Time) (domain.Project, e
 		}
 		return *project, nil
 	}
-	if !projectCanStartWork(project.Status) {
+	if !hasApprovedEstimate || !projectCanStartWork(project.Status) {
 		return domain.Project{}, ErrProjectUnavailable
 	}
 	project.Status = domain.ProjectStatusInProgress

@@ -318,6 +318,8 @@ const (
 	EstimateStatusSent     EstimateStatus = "sent"
 	EstimateStatusApproved EstimateStatus = "approved"
 	EstimateStatusRejected EstimateStatus = "rejected"
+	// EstimateStatusSuperseded marks a quote replaced by a later approval. It is not billable.
+	EstimateStatusSuperseded EstimateStatus = "superseded"
 )
 
 type EstimateLineItem struct {

@@ -55,8 +55,8 @@ func (s *MemoryStore) DecideAppointment(_ context.Context, input DecideAppointme
 	s.appointments[appointmentIndex].DecisionNote = strings.TrimSpace(input.DecisionNote)
 	s.appointments[appointmentIndex].UpdatedAt = now
 	s.appointments[appointmentIndex].DecidedAt = &now
-	if input.Decision == domain.AppointmentStatusScheduled &&
-		(s.projects[projectIndex].Status == domain.ProjectStatusDraft || s.projects[projectIndex].Status == domain.ProjectStatusApproved) {
+	// A visit before the quote is approved leaves the project a draft, so work cannot start.
+	if input.Decision == domain.AppointmentStatusScheduled && s.projects[projectIndex].Status == domain.ProjectStatusApproved {
 		s.projects[projectIndex].Status = domain.ProjectStatusScheduled
 	}
 

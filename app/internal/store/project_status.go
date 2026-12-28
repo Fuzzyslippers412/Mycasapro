@@ -23,6 +23,11 @@ func projectCanStartWork(status domain.ProjectStatus) bool {
 	return status == domain.ProjectStatusApproved || status == domain.ProjectStatusScheduled
 }
 
+// projectAcceptsEstimates is false once work starts. Added work then needs a change order.
+func projectAcceptsEstimates(status domain.ProjectStatus) bool {
+	return status == domain.ProjectStatusDraft || status == domain.ProjectStatusApproved || status == domain.ProjectStatusScheduled
+}
+
 func completedProjectCount(projects []domain.ProjectWorkspaceItem) int {
 	count := 0
 	for _, project := range projects {

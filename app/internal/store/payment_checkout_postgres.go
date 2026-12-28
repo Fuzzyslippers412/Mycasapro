@@ -125,7 +125,7 @@ func (s *PostgresStore) PrepareInvoiceCheckout(ctx context.Context, input Prepar
 			return InvoiceCheckoutPreparation{Attempt: attempt, Invoice: invoice, Organization: organization}, nil
 		}
 	}
-	if !errors.Is(lookupErr, sql.ErrNoRows) {
+	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
 		return InvoiceCheckoutPreparation{}, lookupErr
 	}
 	now := input.Now.UTC()

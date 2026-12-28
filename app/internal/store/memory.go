@@ -902,6 +902,9 @@ func (s *MemoryStore) CreateEstimate(_ context.Context, input CreateEstimateInpu
 	if !s.userBelongsToOrganizationLocked(input.ContractorUserID, project.ContractorOrgID) {
 		return domain.Estimate{}, ErrForbidden
 	}
+	if !projectAcceptsEstimates(project.Status) {
+		return domain.Estimate{}, ErrProjectUnavailable
+	}
 
 	total := int64(0)
 	lineItems := make([]domain.EstimateLineItem, 0, len(input.LineItems))
@@ -1464,7 +1467,13 @@ func (s *MemoryStore) decideEstimate(homeownerUserID string, projectID string, e
 		if s.estimates[idx].Status != domain.EstimateStatusSent {
 			return domain.Estimate{}, ErrEstimateUnavailable
 		}
+		if status == domain.EstimateStatusApproved && !projectAcceptsEstimates(project.Status) {
+			return domain.Estimate{}, ErrEstimateUnavailable
+		}
 		now := time.Now().UTC()
+		if status == domain.EstimateStatusApproved {
+			s.supersedeEstimatesLocked(projectID, estimateID, now)
+		}
 		s.estimates[idx].Status = status
 		s.estimates[idx].UpdatedAt = now
 		s.estimates[idx].DecidedAt = &now
@@ -1472,6 +1481,9 @@ func (s *MemoryStore) decideEstimate(homeownerUserID string, projectID string, e
 			if s.projects[projectIdx].ID == projectID {
 				if status == domain.EstimateStatusApproved {
 					s.projects[projectIdx].Status = domain.ProjectStatusApproved
+					if s.hasUpcomingVisitLocked(projectID, now) {
+						s.projects[projectIdx].Status = domain.ProjectStatusScheduled
+					}
 				}
 				break
 			}

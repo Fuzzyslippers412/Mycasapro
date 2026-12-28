@@ -47,7 +47,11 @@ func (s *PostgresStore) StartProjectWork(ctx context.Context, input StartProject
 	if !member {
 		return domain.Project{}, ErrForbidden
 	}
-	project, err = startProjectWork(&project, now)
+	approved, err := hasApprovedEstimateUsing(ctx, tx, project.ID)
+	if err != nil {
+		return domain.Project{}, err
+	}
+	project, err = startProjectWork(&project, approved, now)
 	if err != nil {
 		return domain.Project{}, err
 	}
@@ -92,7 +96,11 @@ func (s *PostgresStore) StartGuestProjectWork(ctx context.Context, input StartGu
 	if err != nil {
 		return domain.Project{}, err
 	}
-	project, err = startProjectWork(&project, now)
+	approved, err := hasApprovedEstimateUsing(ctx, tx, project.ID)
+	if err != nil {
+		return domain.Project{}, err
+	}
+	project, err = startProjectWork(&project, approved, now)
 	if err != nil {
 		return domain.Project{}, err
 	}

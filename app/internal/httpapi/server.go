@@ -1253,6 +1253,8 @@ func (s *Server) handleCreateEstimate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_estimate", "summary and at least one positive line item are required")
 		case errors.Is(err, store.ErrForbidden):
 			writeError(w, http.StatusForbidden, "forbidden", "contractor cannot estimate this project")
+		case errors.Is(err, store.ErrProjectUnavailable):
+			writeError(w, http.StatusConflict, "project_unavailable", "work has started; propose a change order for added work")
 		case errors.Is(err, store.ErrProjectNotFound):
 			writeError(w, http.StatusNotFound, "project_not_found", "project not found")
 		default:
@@ -1907,7 +1909,7 @@ func (s *Server) handleEstimateDecision(w http.ResponseWriter, r *http.Request, 
 		case errors.Is(err, store.ErrProjectNotFound), errors.Is(err, store.ErrEstimateNotFound):
 			writeError(w, http.StatusNotFound, "estimate_not_found", "estimate not found")
 		case errors.Is(err, store.ErrEstimateUnavailable):
-			writeError(w, http.StatusConflict, "estimate_unavailable", "estimate has already been decided")
+			writeError(w, http.StatusConflict, "estimate_unavailable", "this estimate is no longer open for a decision")
 		default:
 			writeInternalError(w, r, "estimate_decision_failed", err)
 		}

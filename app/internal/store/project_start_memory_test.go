@@ -15,6 +15,10 @@ func TestMemoryStoreStartsAccountAndGuestProjects(t *testing.T) {
 		{ID: "account-project", ContractorOrgID: "account-org", Status: domain.ProjectStatusScheduled, CreatedAt: now.Add(-time.Hour)},
 		{ID: "guest-project", ContractorOrgID: "guest-org", Status: domain.ProjectStatusApproved, CreatedAt: now.Add(-time.Hour)},
 	}
+	repo.estimates = []domain.Estimate{
+		{ID: "account-estimate", ProjectID: "account-project", Status: domain.EstimateStatusApproved},
+		{ID: "guest-project-estimate", ProjectID: "guest-project", Status: domain.EstimateStatusApproved},
+	}
 	repo.memberships = []organizationMembership{{OrganizationID: "account-org", UserID: "contractor-1", Role: string(domain.RoleContractorAdmin)}}
 	repo.invites = []memoryWorkRequestInvite{{
 		Invite:    domain.WorkRequestInvite{ID: "invite-1", ExpiresAt: now.Add(2 * time.Hour)},
