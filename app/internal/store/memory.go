@@ -594,6 +594,8 @@ func (s *MemoryStore) GetContractorDashboard(ctx context.Context, contractorUser
 			continue
 		}
 		if property, ok := s.propertyByIDLocked(workRequest.PropertyID); ok {
+			workRequest.PropertyID = ""
+			workRequest.RequestedByUserID = ""
 			workRequest.Attachments = []domain.Attachment{}
 			workRequest.GuestEstimateCount = 0
 			workRequest.InterestCount = s.opportunityInterestCountLocked(workRequest.ID)

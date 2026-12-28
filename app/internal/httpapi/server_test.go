@@ -136,6 +136,8 @@ func testConfig() config.Config {
 		AppName:        "MyCasaPro",
 		WebURL:         "http://localhost:3000",
 		AllowedOrigins: []string{"http://localhost:3000"},
+
+		OpenRequestsEnabled: true,
 	}
 }
 
@@ -1409,7 +1411,7 @@ func TestEstimateWorkflowRoutes(t *testing.T) {
 		t.Fatalf("unmarshal second completion claim: %v", err)
 	}
 
-	pngData := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 'I', 'H', 'D', 'R'}
+	pngData := pngBytes(t)
 	var completionUploadBody bytes.Buffer
 	completionWriter := multipart.NewWriter(&completionUploadBody)
 	completionPart, err := completionWriter.CreateFormFile("file", "finished-door.png")
@@ -1748,7 +1750,7 @@ func TestWorkRequestAttachmentUploadAndDownload(t *testing.T) {
 		t.Fatalf("unmarshal work request: %v", err)
 	}
 
-	pngData := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 'I', 'H', 'D', 'R'}
+	pngData := pngBytes(t)
 	var uploadBody bytes.Buffer
 	writer := multipart.NewWriter(&uploadBody)
 	part, err := writer.CreateFormFile("file", "leak.png")
@@ -1924,7 +1926,7 @@ func TestGuestInviteEstimateFlow(t *testing.T) {
 		t.Fatalf("unmarshal invite request: %v", err)
 	}
 
-	attachmentBytes := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 'e', 'v', 'i', 'd', 'e', 'n', 'c', 'e'}
+	attachmentBytes := pngBytes(t)
 	var attachmentBody bytes.Buffer
 	attachmentWriter := multipart.NewWriter(&attachmentBody)
 	attachmentPart, err := attachmentWriter.CreateFormFile("file", "loose-tile.png")
@@ -2288,7 +2290,7 @@ func TestGuestInviteEstimateFlow(t *testing.T) {
 	if guestCompletion.ProjectID != decision.Project.ID || guestCompletion.Status != domain.CompletionClaimStatusSubmitted {
 		t.Fatalf("guest completion mismatch: %+v", guestCompletion)
 	}
-	guestEvidenceBytes := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 'f', 'i', 'n', 'i', 's', 'h', 'e', 'd'}
+	guestEvidenceBytes := pngBytes(t)
 	var guestEvidenceBody bytes.Buffer
 	guestEvidenceWriter := multipart.NewWriter(&guestEvidenceBody)
 	guestEvidencePart, err := guestEvidenceWriter.CreateFormFile("file", "finished-tile.png")

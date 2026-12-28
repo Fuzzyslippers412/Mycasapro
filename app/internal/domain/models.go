@@ -126,8 +126,9 @@ type EmailNotification struct {
 	SentAt         *time.Time          `json:"sent_at,omitempty"`
 }
 
+// InviteProperty carries the label and street address only after award.
 type InviteProperty struct {
-	Label        string `json:"label"`
+	Label        string `json:"label,omitempty"`
 	AddressLine1 string `json:"address_line_1,omitempty"`
 	AddressLine2 string `json:"address_line_2,omitempty"`
 	City         string `json:"city"`
@@ -271,8 +272,8 @@ type HomeownerDashboard struct {
 	ProjectHistory  []ProjectWorkspaceItem `json:"project_history"`
 }
 
+// OpportunityProperty is all a contractor may know about a home before award.
 type OpportunityProperty struct {
-	Label       string `json:"label"`
 	City        string `json:"city"`
 	Region      string `json:"region"`
 	CountryCode string `json:"country_code"`

@@ -161,9 +161,10 @@ func (s *MemoryStore) GetInviteTask(_ context.Context, tokenHash string, now tim
 		}
 	}
 	inviteProperty := domain.InviteProperty{
-		Label: property.Label, City: property.City, Region: property.Region, CountryCode: property.CountryCode,
+		City: property.City, Region: property.Region, CountryCode: property.CountryCode,
 	}
 	if project != nil {
+		inviteProperty.Label = property.Label
 		inviteProperty.AddressLine1 = property.AddressLine1
 		inviteProperty.AddressLine2 = property.AddressLine2
 		inviteProperty.PostalCode = property.PostalCode

@@ -180,11 +180,11 @@ func (s *PostgresStore) GetInviteTask(ctx context.Context, tokenHash string, now
 	`, invite.WorkRequestID)
 	var request domain.WorkRequest
 	var property domain.InviteProperty
-	var addressLine1, addressLine2, postalCode string
+	var label, addressLine1, addressLine2, postalCode string
 	var status, visibility string
 	if err := row.Scan(&request.ID, &request.PropertyID, &request.RequestedByUserID, &request.Title, &request.Category,
 		&request.Area, &request.Urgency, &request.Description, &request.PreferredTiming, &status, &visibility, &request.CreatedAt,
-		&property.Label, &addressLine1, &addressLine2, &property.City, &property.Region, &postalCode, &property.CountryCode); err != nil {
+		&label, &addressLine1, &addressLine2, &property.City, &property.Region, &postalCode, &property.CountryCode); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.InviteTask{}, ErrInviteNotFound
 		}
@@ -236,6 +236,7 @@ func (s *PostgresStore) GetInviteTask(ctx context.Context, tokenHash string, now
 		}
 		awarded.Status = domain.ProjectStatus(projectStatus)
 		project = &awarded
+		property.Label = label
 		property.AddressLine1 = addressLine1
 		property.AddressLine2 = addressLine2
 		property.PostalCode = postalCode

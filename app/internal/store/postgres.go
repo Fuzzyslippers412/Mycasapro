@@ -418,9 +418,9 @@ func (s *PostgresStore) GetContractorDashboard(ctx context.Context, contractorUs
 
 	requestRows, err := s.db.QueryContext(ctx, `
 		select
-			wr.id, wr.property_id, wr.requested_by_user_id, wr.title, wr.category, wr.area, wr.urgency, wr.description, wr.preferred_timing, wr.status, wr.visibility, wr.created_at,
+			wr.id, wr.title, wr.category, wr.area, wr.urgency, wr.description, wr.preferred_timing, wr.status, wr.visibility, wr.created_at,
 			(select count(*) from opportunity_interests counts where counts.work_request_id=wr.id and counts.status=$1),
-			p.label, p.city, p.region, p.country_code
+			p.city, p.region, p.country_code
 		from work_requests wr
 		join properties p on p.id = wr.property_id
 		where wr.visibility=$2 and wr.status not in ($3, $4)
@@ -437,11 +437,11 @@ func (s *PostgresStore) GetContractorDashboard(ctx context.Context, contractorUs
 		item.Interests = []domain.OpportunityInterest{}
 		var requestStatus, requestVisibility string
 		if err := requestRows.Scan(
-			&item.WorkRequest.ID, &item.WorkRequest.PropertyID, &item.WorkRequest.RequestedByUserID,
+			&item.WorkRequest.ID,
 			&item.WorkRequest.Title, &item.WorkRequest.Category, &item.WorkRequest.Area, &item.WorkRequest.Urgency,
 			&item.WorkRequest.Description, &item.WorkRequest.PreferredTiming, &requestStatus, &requestVisibility,
 			&item.WorkRequest.CreatedAt, &item.WorkRequest.InterestCount,
-			&item.Property.Label, &item.Property.City, &item.Property.Region, &item.Property.CountryCode,
+			&item.Property.City, &item.Property.Region, &item.Property.CountryCode,
 		); err != nil {
 			return domain.ContractorDashboard{}, err
 		}

@@ -33,7 +33,6 @@ func isWorkRequestAvailable(workRequest domain.WorkRequest) bool {
 
 func opportunityProperty(property domain.Property) domain.OpportunityProperty {
 	return domain.OpportunityProperty{
-		Label:       property.Label,
 		City:        property.City,
 		Region:      property.Region,
 		CountryCode: property.CountryCode,

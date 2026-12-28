@@ -107,6 +107,11 @@ func (s *Server) receiveAttachment(w http.ResponseWriter, r *http.Request) (rece
 		writeError(w, http.StatusUnsupportedMediaType, "unsupported_file", "supported files are JPEG, PNG, WebP, HEIC, and PDF")
 		return receivedAttachment{}, false
 	}
+	data, err = stripPhotoMetadata(contentType, data)
+	if err != nil {
+		writeError(w, http.StatusUnsupportedMediaType, "unreadable_photo", "this photo could not be read; try saving it again or choose another file")
+		return receivedAttachment{}, false
+	}
 	fileName := safeFileName(header.Filename)
 	if fileName == "" {
 		writeError(w, http.StatusBadRequest, "invalid_file_name", "the uploaded file name is invalid")
@@ -329,7 +334,10 @@ func (s *Server) serveAttachment(w http.ResponseWriter, r *http.Request, attachm
 		writeError(w, http.StatusInternalServerError, "attachment_unavailable", "unable to read the file")
 		return
 	}
+	writeAttachmentContent(w, attachment, data)
+}
 
+func writeAttachmentContent(w http.ResponseWriter, attachment domain.Attachment, data []byte) {
 	w.Header().Set("Content-Type", attachment.ContentType)
 	w.Header().Set("Content-Length", int64String(int64(len(data))))
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": attachment.FileName}))
@@ -425,7 +433,7 @@ func safeFileName(value string) string {
 	}, value)
 	value = strings.TrimSpace(value)
 	if len(value) > 180 {
-		value = value[:180]
+		value = strings.ToValidUTF8(value[:180], "")
 	}
 	return value
 }

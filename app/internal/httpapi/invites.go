@@ -6,12 +6,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/mail"
 	"strings"
 	"time"
 
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/domain"
+	"github.com/Fuzzyslippers412/Mycasapro/app/internal/filestore"
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/notification"
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/store"
 )
@@ -145,10 +147,20 @@ func (s *Server) handleGetInviteTask(w http.ResponseWriter, r *http.Request) {
 		writeInviteStoreError(w, err)
 		return
 	}
+	awarded := task.Project != nil
+	withheldFiles := 0
 	attachments := make([]map[string]any, 0, len(task.WorkRequest.Attachments))
-	for _, attachment := range task.WorkRequest.Attachments {
+	for index, attachment := range task.WorkRequest.Attachments {
+		fileName := attachment.FileName
+		if !awarded {
+			if !shareableBeforeAward(attachment.ContentType) {
+				withheldFiles++
+				continue
+			}
+			fileName = preAwardFileName(index, attachment.ContentType)
+		}
 		attachments = append(attachments, map[string]any{
-			"id": attachment.ID, "file_name": attachment.FileName, "content_type": attachment.ContentType,
+			"id": attachment.ID, "file_name": fileName, "content_type": attachment.ContentType,
 			"size_bytes":   attachment.SizeBytes,
 			"content_path": "/api/v1/invites/" + token + "/attachments/" + attachment.ID,
 		})
@@ -207,7 +219,7 @@ func (s *Server) handleGetInviteTask(w http.ResponseWriter, r *http.Request) {
 			"id": task.WorkRequest.ID, "title": task.WorkRequest.Title, "category": task.WorkRequest.Category,
 			"area": task.WorkRequest.Area, "urgency": task.WorkRequest.Urgency,
 			"description": task.WorkRequest.Description, "preferred_timing": task.WorkRequest.PreferredTiming,
-			"attachments": attachments, "status": task.WorkRequest.Status, "created_at": task.WorkRequest.CreatedAt,
+			"attachments": attachments, "withheld_file_count": withheldFiles, "status": task.WorkRequest.Status, "created_at": task.WorkRequest.CreatedAt,
 		},
 		"response":          task.Response,
 		"project":           task.Project,
@@ -229,12 +241,61 @@ func (s *Server) handleDownloadInviteAttachment(w http.ResponseWriter, r *http.R
 	if !ok {
 		return
 	}
-	attachment, err := s.store.GetWorkRequestAttachmentForInvite(r.Context(), tokenHash, attachmentID, time.Now().UTC())
+	now := time.Now().UTC()
+	task, err := s.store.GetInviteTask(r.Context(), tokenHash, now)
 	if err != nil {
 		writeInviteStoreError(w, err)
 		return
 	}
-	s.serveAttachment(w, r, attachment)
+	attachment, err := s.store.GetWorkRequestAttachmentForInvite(r.Context(), tokenHash, attachmentID, now)
+	if err != nil {
+		writeInviteStoreError(w, err)
+		return
+	}
+	if task.Project != nil {
+		s.serveAttachment(w, r, attachment)
+		return
+	}
+	s.servePreAwardPhoto(w, r, task, attachment)
+}
+
+// servePreAwardPhoto cleans the file again as it is sent, which also covers
+// photos stored before uploads were cleaned.
+func (s *Server) servePreAwardPhoto(w http.ResponseWriter, r *http.Request, task domain.InviteTask, attachment domain.Attachment) {
+	if !shareableBeforeAward(attachment.ContentType) {
+		writeError(w, http.StatusForbidden, "attachment_withheld", "this file is shared after the homeowner awards the job")
+		return
+	}
+	data, err := s.files.Read(r.Context(), attachment.StorageKey)
+	if err != nil {
+		if errors.Is(err, filestore.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "attachment_missing", "the file is no longer available")
+		} else {
+			writeError(w, http.StatusInternalServerError, "attachment_unavailable", "unable to read the file")
+		}
+		return
+	}
+	data, err = stripPhotoMetadata(attachment.ContentType, data)
+	if err != nil {
+		writeError(w, http.StatusForbidden, "attachment_withheld", "this file is shared after the homeowner awards the job")
+		return
+	}
+	digest := sha256.Sum256(data)
+	attachment.SHA256 = hex.EncodeToString(digest[:])
+	attachment.FileName = preAwardFileName(0, attachment.ContentType)
+	for index, candidate := range task.WorkRequest.Attachments {
+		if candidate.ID == attachment.ID {
+			attachment.FileName = preAwardFileName(index, attachment.ContentType)
+			break
+		}
+	}
+	writeAttachmentContent(w, attachment, data)
+}
+
+// preAwardFileName hides the original name, which often contains an address or a person.
+func preAwardFileName(index int, contentType string) string {
+	extension := map[string]string{"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}[contentType]
+	return fmt.Sprintf("photo-%d%s", index+1, extension)
 }
 
 func (s *Server) handleCreateGuestEstimate(w http.ResponseWriter, r *http.Request) {

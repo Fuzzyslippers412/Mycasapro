@@ -32,6 +32,11 @@ type Config struct {
 	StripePublishableKey string
 	StripeWebhookSecret  string
 	StripeCurrency       string
+
+	// OpenRequestsEnabled lets homeowners publish a request to every contractor account.
+	// It has no environment setting on purpose: it stays off until trade, service area,
+	// and credentials are checked by the API. Only tests turn it on.
+	OpenRequestsEnabled bool
 }
 
 func Load() Config {

@@ -285,6 +285,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, _ *http.Request) {
 		"email_delivery":    s.cfg.EmailDeliveryEnabled(),
 		"payments_provider": s.cfg.PaymentsProvider,
 		"provider_payments": s.cfg.StripeEnabled(),
+		"open_requests":     s.cfg.OpenRequestsEnabled,
 		"roles": []string{
 			"homeowner",
 			"contractor",
@@ -723,6 +724,10 @@ func (s *Server) handleUpdateWorkRequestVisibility(w http.ResponseWriter, r *htt
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	if !s.cfg.OpenRequestsEnabled && strings.TrimSpace(req.Visibility) == string(domain.WorkRequestVisibilityQualifiedMarketplace) {
+		writeOpenRequestsDisabled(w)
+		return
+	}
 	workRequest, err := s.store.UpdateWorkRequestVisibility(r.Context(), store.UpdateWorkRequestVisibilityInput{
 		HomeownerUserID: homeownerID,
 		WorkRequestID:   workRequestID,
@@ -731,7 +736,7 @@ func (s *Server) handleUpdateWorkRequestVisibility(w http.ResponseWriter, r *htt
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrInvalidInput):
-			writeError(w, http.StatusBadRequest, "invalid_visibility", "visibility must be private, invite_only, or qualified_marketplace")
+			writeError(w, http.StatusBadRequest, "invalid_visibility", "visibility must be private or invite_only")
 		case errors.Is(err, store.ErrWorkRequestNotFound):
 			writeError(w, http.StatusNotFound, "work_request_not_found", "work request not found")
 		case errors.Is(err, store.ErrWorkRequestUnavailable):
@@ -852,10 +857,22 @@ func (s *Server) handleContractorDashboard(w http.ResponseWriter, r *http.Reques
 		writeInternalError(w, r, "dashboard_unavailable", err)
 		return
 	}
+	if !s.cfg.OpenRequestsEnabled {
+		dashboard.AvailableRequests = []domain.ContractorInboxItem{}
+		dashboard.Summary.AvailableRequestCount = 0
+	}
 	writeJSON(w, http.StatusOK, dashboard)
 }
 
+func writeOpenRequestsDisabled(w http.ResponseWriter) {
+	writeError(w, http.StatusConflict, "open_requests_disabled", "requests are shared by private invitation only")
+}
+
 func (s *Server) handleCreateOpportunityInterest(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.OpenRequestsEnabled {
+		writeOpenRequestsDisabled(w)
+		return
+	}
 	contractorID, ok := requirePathValue(w, r, "contractorID")
 	if !ok {
 		return
