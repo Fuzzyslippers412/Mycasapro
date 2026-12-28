@@ -11,6 +11,7 @@ const nextConfig: NextConfig = {
   agentRules: false,
   experimental: {
     useTypeScriptCli: true,
+    agentUpgrade: false,
   },
   turbopack: {
     root: rootDir,
