@@ -8,6 +8,7 @@ on:
       - "app/**"
       - "web/**"
       - "infra/docker-compose.local.yml"
+      - "infra/docker-compose.local-build.yml"
       - "infra/smoke-test.sh"
       - ".github/workflows/appliance-smoke.yml"
 
@@ -20,4 +21,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+      # Build this commit. Without this the test would pull the last release.
       - run: ./infra/smoke-test.sh
+        env:
+          MYCASAPRO_SMOKE_BUILD: "1"
