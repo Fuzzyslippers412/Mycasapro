@@ -13,22 +13,30 @@ import (
 )
 
 type MemoryStore struct {
-	mu             sync.RWMutex
-	users          []UserCredentials
-	sessions       []memorySession
-	properties     []domain.Property
-	workRequests   []domain.WorkRequest
-	attachments    []domain.Attachment
-	invites        []memoryWorkRequestInvite
-	emailOutbox    []domain.EmailNotification
-	guestEstimates []domain.GuestEstimate
-	organizations  []domain.Organization
-	projects       []domain.Project
-	estimates      []domain.Estimate
-	appointments   []domain.Appointment
-	invoices       []domain.Invoice
-	messages       []domain.ProjectMessage
-	memberships    []organizationMembership
+	mu                sync.RWMutex
+	users             []UserCredentials
+	sessions          []memorySession
+	integrationTokens []memoryIntegrationToken
+	properties        []domain.Property
+	workRequests      []domain.WorkRequest
+	attachments       []domain.Attachment
+	invites           []memoryWorkRequestInvite
+	emailOutbox       []domain.EmailNotification
+	guestEstimates    []domain.GuestEstimate
+	organizations     []domain.Organization
+	interests         []domain.OpportunityInterest
+	projects          []domain.Project
+	estimates         []domain.Estimate
+	changeOrders      []domain.ChangeOrder
+	warranties        []domain.ProjectWarranty
+	appointments      []domain.Appointment
+	invoices          []domain.Invoice
+	paymentAttempts   []domain.PaymentAttempt
+	paymentEvents     map[string]string
+	messages          []domain.ProjectMessage
+	completionClaims  []domain.ProjectCompletionClaim
+	workUpdates       []domain.ProjectWorkUpdate
+	memberships       []organizationMembership
 }
 
 type memorySession struct {
@@ -36,6 +44,11 @@ type memorySession struct {
 	TokenHash string
 	ExpiresAt time.Time
 	CreatedAt time.Time
+}
+
+type memoryIntegrationToken struct {
+	Token     domain.IntegrationToken
+	TokenHash string
 }
 
 type memoryWorkRequestInvite struct {
@@ -52,21 +65,29 @@ type organizationMembership struct {
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		users:          []UserCredentials{},
-		sessions:       []memorySession{},
-		properties:     []domain.Property{},
-		workRequests:   []domain.WorkRequest{},
-		attachments:    []domain.Attachment{},
-		invites:        []memoryWorkRequestInvite{},
-		emailOutbox:    []domain.EmailNotification{},
-		guestEstimates: []domain.GuestEstimate{},
-		organizations:  []domain.Organization{},
-		projects:       []domain.Project{},
-		estimates:      []domain.Estimate{},
-		appointments:   []domain.Appointment{},
-		invoices:       []domain.Invoice{},
-		messages:       []domain.ProjectMessage{},
-		memberships:    []organizationMembership{},
+		users:             []UserCredentials{},
+		sessions:          []memorySession{},
+		integrationTokens: []memoryIntegrationToken{},
+		properties:        []domain.Property{},
+		workRequests:      []domain.WorkRequest{},
+		attachments:       []domain.Attachment{},
+		invites:           []memoryWorkRequestInvite{},
+		emailOutbox:       []domain.EmailNotification{},
+		guestEstimates:    []domain.GuestEstimate{},
+		organizations:     []domain.Organization{},
+		interests:         []domain.OpportunityInterest{},
+		projects:          []domain.Project{},
+		estimates:         []domain.Estimate{},
+		changeOrders:      []domain.ChangeOrder{},
+		warranties:        []domain.ProjectWarranty{},
+		appointments:      []domain.Appointment{},
+		invoices:          []domain.Invoice{},
+		paymentAttempts:   []domain.PaymentAttempt{},
+		paymentEvents:     make(map[string]string),
+		messages:          []domain.ProjectMessage{},
+		completionClaims:  []domain.ProjectCompletionClaim{},
+		workUpdates:       []domain.ProjectWorkUpdate{},
+		memberships:       []organizationMembership{},
 	}
 }
 
@@ -233,7 +254,8 @@ func (s *MemoryStore) CreateWorkRequest(_ context.Context, input CreateWorkReque
 		strings.TrimSpace(input.Category) == "" ||
 		strings.TrimSpace(input.Area) == "" ||
 		strings.TrimSpace(input.Urgency) == "" ||
-		strings.TrimSpace(input.Description) == "" {
+		strings.TrimSpace(input.Description) == "" ||
+		!isHomeownerSelectableVisibility(normalizedWorkRequestVisibility(input.Visibility)) {
 		return domain.WorkRequest{}, ErrInvalidInput
 	}
 
@@ -255,12 +277,34 @@ func (s *MemoryStore) CreateWorkRequest(_ context.Context, input CreateWorkReque
 		Description:       strings.TrimSpace(input.Description),
 		PreferredTiming:   strings.TrimSpace(input.PreferredTiming),
 		Status:            domain.WorkRequestStatusNew,
+		Visibility:        normalizedWorkRequestVisibility(input.Visibility),
 		Attachments:       []domain.Attachment{},
 		CreatedAt:         time.Now().UTC(),
 	}
 
 	s.workRequests = append(s.workRequests, request)
 	return request, nil
+}
+
+func (s *MemoryStore) UpdateWorkRequestVisibility(_ context.Context, input UpdateWorkRequestVisibilityInput) (domain.WorkRequest, error) {
+	if strings.TrimSpace(input.HomeownerUserID) == "" || strings.TrimSpace(input.WorkRequestID) == "" || !isHomeownerSelectableVisibility(input.Visibility) {
+		return domain.WorkRequest{}, ErrInvalidInput
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for index := range s.workRequests {
+		request := &s.workRequests[index]
+		if request.ID != strings.TrimSpace(input.WorkRequestID) || request.RequestedByUserID != strings.TrimSpace(input.HomeownerUserID) {
+			continue
+		}
+		if request.Visibility == domain.WorkRequestVisibilityAwarded || request.Visibility == domain.WorkRequestVisibilityClosed || request.Status == domain.WorkRequestStatusConverted {
+			return domain.WorkRequest{}, ErrWorkRequestUnavailable
+		}
+		request.Visibility = input.Visibility
+		return *request, nil
+	}
+	return domain.WorkRequest{}, ErrWorkRequestNotFound
 }
 
 func (s *MemoryStore) ListWorkRequests(_ context.Context, homeownerUserID string) ([]domain.WorkRequest, error) {
@@ -272,6 +316,7 @@ func (s *MemoryStore) ListWorkRequests(_ context.Context, homeownerUserID string
 		if workRequest.RequestedByUserID == homeownerUserID {
 			workRequest.Attachments = s.listWorkRequestAttachmentsLocked(workRequest.ID)
 			workRequest.GuestEstimateCount = s.guestEstimateCountLocked(workRequest.ID)
+			workRequest.InterestCount = s.opportunityInterestCountLocked(workRequest.ID)
 			out = append(out, workRequest)
 		}
 	}
@@ -351,13 +396,11 @@ func (s *MemoryStore) GetWorkRequestAttachmentForContractor(_ context.Context, c
 	if !ok {
 		return domain.Attachment{}, ErrAttachmentNotFound
 	}
-	authorized := workRequest.Status != domain.WorkRequestStatusConverted && workRequest.Status != domain.WorkRequestStatusDeclined
-	if !authorized {
-		for _, project := range s.projects {
-			if project.WorkRequestID == workRequest.ID && s.userBelongsToOrganizationLocked(strings.TrimSpace(contractorUserID), project.ContractorOrgID) {
-				authorized = true
-				break
-			}
+	authorized := false
+	for _, project := range s.projects {
+		if project.WorkRequestID == workRequest.ID && s.userBelongsToOrganizationLocked(strings.TrimSpace(contractorUserID), project.ContractorOrgID) {
+			authorized = true
+			break
 		}
 	}
 	if !authorized {
@@ -395,13 +438,16 @@ func (s *MemoryStore) GetHomeownerDashboard(ctx context.Context, homeownerUserID
 	if err != nil {
 		return domain.HomeownerDashboard{}, err
 	}
+	activeProjects, projectHistory := partitionProjectWorkspace(projects)
 
 	summary := domain.DashboardSummary{
 		PropertyCount:           len(properties),
 		ScheduledVisitCount:     0,
-		ActiveProjectCount:      len(projects),
+		ActiveProjectCount:      len(activeProjects),
+		CompletedProjectCount:   completedProjectCount(projectHistory),
 		OutstandingInvoiceCount: 0,
 		RequestsByStatus:        map[string]int{},
+		OpenRepairCount:         len(activeProjects),
 	}
 	for _, workRequest := range workRequests {
 		summary.RequestsByStatus[string(workRequest.Status)]++
@@ -416,12 +462,33 @@ func (s *MemoryStore) GetHomeownerDashboard(ctx context.Context, homeownerUserID
 		}
 	}
 	s.mu.RLock()
-	for _, project := range projects {
+	now := time.Now().UTC()
+	for _, project := range activeProjects {
 		latest, ok := s.latestEstimateForProjectLocked(project.Project.ID)
 		if ok && latest.Status == domain.EstimateStatusSent {
 			summary.PendingApprovalCount++
 		}
-		summary.ScheduledVisitCount += len(s.listAppointmentsForProjectLocked(project.Project.ID))
+		for _, appointment := range s.listAppointmentsForProjectLocked(project.Project.ID) {
+			switch appointment.Status {
+			case domain.AppointmentStatusProposed:
+				summary.PendingApprovalCount++
+			case domain.AppointmentStatusScheduled:
+				if appointment.EndsAt.Before(now) {
+					continue
+				}
+				summary.ScheduledVisitCount++
+			}
+		}
+		for _, invoice := range s.listInvoicesForProjectLocked(project.Project.ID) {
+			if invoice.OutstandingAmountCents > 0 {
+				summary.OutstandingInvoiceCount++
+			}
+		}
+		if project.Project.Status == domain.ProjectStatusCompletionReview {
+			summary.PendingApprovalCount++
+		}
+	}
+	for _, project := range projectHistory {
 		for _, invoice := range s.listInvoicesForProjectLocked(project.Project.ID) {
 			if invoice.OutstandingAmountCents > 0 {
 				summary.OutstandingInvoiceCount++
@@ -435,7 +502,8 @@ func (s *MemoryStore) GetHomeownerDashboard(ctx context.Context, homeownerUserID
 		Summary:         summary,
 		Properties:      properties,
 		WorkRequests:    workRequests,
-		ActiveProjects:  projects,
+		ActiveProjects:  activeProjects,
+		ProjectHistory:  projectHistory,
 	}, nil
 }
 
@@ -477,12 +545,32 @@ func (s *MemoryStore) ListOrganizations(_ context.Context, contractorUserID stri
 	out := make([]domain.Organization, 0)
 	for _, organization := range s.organizations {
 		if _, ok := orgIDs[organization.ID]; ok {
-			out = append(out, organization)
+			out = append(out, finalizeOrganizationPaymentState(organization))
 		}
 	}
 	slices.SortFunc(out, func(a, b domain.Organization) int {
 		return b.CreatedAt.Compare(a.CreatedAt)
 	})
+	return out, nil
+}
+
+func (s *MemoryStore) ListServiceProvidersForHomeowner(_ context.Context, homeownerUserID string) ([]domain.Organization, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	organizationIDs := make(map[string]struct{})
+	for _, project := range s.projects {
+		property, ok := s.propertyByIDLocked(project.PropertyID)
+		if ok && property.HomeownerUserID == strings.TrimSpace(homeownerUserID) {
+			organizationIDs[project.ContractorOrgID] = struct{}{}
+		}
+	}
+	out := make([]domain.Organization, 0, len(organizationIDs))
+	for _, organization := range s.organizations {
+		if _, ok := organizationIDs[organization.ID]; ok {
+			out = append(out, finalizeOrganizationPaymentState(organization))
+		}
+	}
+	slices.SortFunc(out, func(a, b domain.Organization) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
 }
 
@@ -502,15 +590,17 @@ func (s *MemoryStore) GetContractorDashboard(ctx context.Context, contractorUser
 
 	available := make([]domain.ContractorInboxItem, 0)
 	for _, workRequest := range s.workRequests {
-		if workRequest.Status == domain.WorkRequestStatusConverted || workRequest.Status == domain.WorkRequestStatusDeclined {
+		if workRequest.Visibility != domain.WorkRequestVisibilityQualifiedMarketplace || !isWorkRequestAvailable(workRequest) {
 			continue
 		}
 		if property, ok := s.propertyByIDLocked(workRequest.PropertyID); ok {
-			workRequest.Attachments = s.listWorkRequestAttachmentsLocked(workRequest.ID)
-			workRequest.GuestEstimateCount = s.guestEstimateCountLocked(workRequest.ID)
+			workRequest.Attachments = []domain.Attachment{}
+			workRequest.GuestEstimateCount = 0
+			workRequest.InterestCount = s.opportunityInterestCountLocked(workRequest.ID)
 			available = append(available, domain.ContractorInboxItem{
 				WorkRequest: workRequest,
-				Property:    property,
+				Property:    opportunityProperty(property),
+				Interests:   s.opportunityInterestsForOrganizationsLocked(workRequest.ID, orgIDs),
 			})
 		}
 	}
@@ -519,13 +609,15 @@ func (s *MemoryStore) GetContractorDashboard(ctx context.Context, contractorUser
 	})
 
 	projects := s.listProjectsForContractorLocked(orgIDs)
+	activeProjects, projectHistory := partitionProjectWorkspace(projects)
 
 	summary := domain.ContractorDashboardSummary{
 		OrganizationCount:     len(organizations),
 		AvailableRequestCount: len(available),
-		ActiveProjectCount:    len(projects),
+		ActiveProjectCount:    len(activeProjects),
+		CompletedProjectCount: completedProjectCount(projectHistory),
 	}
-	for _, project := range projects {
+	for _, project := range activeProjects {
 		latest, ok := s.latestEstimateForProjectLocked(project.Project.ID)
 		if !ok || latest.Status == domain.EstimateStatusRejected || latest.Status == domain.EstimateStatusDraft {
 			summary.PendingQuoteCount++
@@ -537,57 +629,135 @@ func (s *MemoryStore) GetContractorDashboard(ctx context.Context, contractorUser
 		Summary:           summary,
 		Organizations:     organizations,
 		AvailableRequests: available,
-		ActiveProjects:    projects,
+		ActiveProjects:    activeProjects,
+		ProjectHistory:    projectHistory,
 	}, nil
 }
 
-func (s *MemoryStore) CreateProjectFromRequest(_ context.Context, input CreateProjectFromRequestInput) (domain.Project, error) {
-	if strings.TrimSpace(input.ContractorUserID) == "" ||
-		strings.TrimSpace(input.OrganizationID) == "" ||
-		strings.TrimSpace(input.WorkRequestID) == "" {
+func (s *MemoryStore) CreateOpportunityInterest(_ context.Context, input CreateOpportunityInterestInput) (domain.OpportunityInterest, error) {
+	if strings.TrimSpace(input.ContractorUserID) == "" || strings.TrimSpace(input.OrganizationID) == "" || strings.TrimSpace(input.WorkRequestID) == "" {
+		return domain.OpportunityInterest{}, ErrInvalidInput
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	organizationID := strings.TrimSpace(input.OrganizationID)
+	if !s.userBelongsToOrganizationLocked(strings.TrimSpace(input.ContractorUserID), organizationID) {
+		return domain.OpportunityInterest{}, ErrForbidden
+	}
+	workRequest, ok := s.workRequestByIDLocked(strings.TrimSpace(input.WorkRequestID))
+	if !ok {
+		return domain.OpportunityInterest{}, ErrWorkRequestNotFound
+	}
+	if workRequest.Visibility != domain.WorkRequestVisibilityQualifiedMarketplace || !isWorkRequestAvailable(workRequest) {
+		return domain.OpportunityInterest{}, ErrWorkRequestUnavailable
+	}
+	for _, interest := range s.interests {
+		if interest.WorkRequestID == workRequest.ID && interest.ContractorOrgID == organizationID {
+			return interest, nil
+		}
+	}
+	organization, ok := s.organizationByIDLocked(organizationID)
+	if !ok {
+		return domain.OpportunityInterest{}, ErrOrganizationNotFound
+	}
+	now := time.Now().UTC()
+	interest := domain.OpportunityInterest{
+		ID:               newID("interest"),
+		WorkRequestID:    workRequest.ID,
+		ContractorOrgID:  organization.ID,
+		OrganizationName: organization.Name,
+		Message:          strings.TrimSpace(input.Message),
+		Status:           domain.OpportunityInterestStatusInterested,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	s.interests = append(s.interests, interest)
+	return interest, nil
+}
+
+func (s *MemoryStore) ListOpportunityInterests(_ context.Context, homeownerUserID string, workRequestID string) ([]domain.OpportunityInterest, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	workRequest, ok := s.workRequestByIDLocked(strings.TrimSpace(workRequestID))
+	if !ok || workRequest.RequestedByUserID != strings.TrimSpace(homeownerUserID) {
+		return nil, ErrWorkRequestNotFound
+	}
+	out := make([]domain.OpportunityInterest, 0)
+	for _, interest := range s.interests {
+		if interest.WorkRequestID == workRequest.ID {
+			out = append(out, interest)
+		}
+	}
+	slices.SortFunc(out, func(a, b domain.OpportunityInterest) int { return b.CreatedAt.Compare(a.CreatedAt) })
+	return out, nil
+}
+
+func (s *MemoryStore) AwardOpportunityInterest(_ context.Context, input AwardOpportunityInterestInput) (domain.Project, error) {
+	if strings.TrimSpace(input.HomeownerUserID) == "" || strings.TrimSpace(input.WorkRequestID) == "" || strings.TrimSpace(input.InterestID) == "" {
 		return domain.Project{}, ErrInvalidInput
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if !s.userBelongsToOrganizationLocked(input.ContractorUserID, input.OrganizationID) {
-		return domain.Project{}, ErrForbidden
-	}
-
-	var requestIndex = -1
-	for idx := range s.workRequests {
-		if s.workRequests[idx].ID == input.WorkRequestID {
-			requestIndex = idx
+	requestIndex := -1
+	for index := range s.workRequests {
+		if s.workRequests[index].ID == strings.TrimSpace(input.WorkRequestID) && s.workRequests[index].RequestedByUserID == strings.TrimSpace(input.HomeownerUserID) {
+			requestIndex = index
 			break
 		}
 	}
 	if requestIndex < 0 {
 		return domain.Project{}, ErrWorkRequestNotFound
 	}
-
 	workRequest := s.workRequests[requestIndex]
-	if workRequest.Status == domain.WorkRequestStatusConverted || workRequest.Status == domain.WorkRequestStatusDeclined {
+	if !isWorkRequestAvailable(workRequest) {
 		return domain.Project{}, ErrWorkRequestUnavailable
 	}
-
+	interestIndex := -1
+	for index := range s.interests {
+		if s.interests[index].ID == strings.TrimSpace(input.InterestID) && s.interests[index].WorkRequestID == workRequest.ID {
+			interestIndex = index
+			break
+		}
+	}
+	if interestIndex < 0 || s.interests[interestIndex].Status != domain.OpportunityInterestStatusInterested {
+		return domain.Project{}, ErrOpportunityInterestNotFound
+	}
+	for _, project := range s.projects {
+		if project.WorkRequestID == workRequest.ID {
+			return domain.Project{}, ErrWorkRequestUnavailable
+		}
+	}
 	title := strings.TrimSpace(input.Title)
 	if title == "" {
 		title = workRequest.Title
 	}
-
+	now := time.Now().UTC()
 	project := domain.Project{
 		ID:              newID("proj"),
 		PropertyID:      workRequest.PropertyID,
 		WorkRequestID:   workRequest.ID,
-		ContractorOrgID: input.OrganizationID,
+		ContractorOrgID: s.interests[interestIndex].ContractorOrgID,
 		Title:           title,
 		Status:          domain.ProjectStatusDraft,
-		CreatedAt:       time.Now().UTC(),
+		CreatedAt:       now,
 	}
-
 	s.projects = append(s.projects, project)
 	s.workRequests[requestIndex].Status = domain.WorkRequestStatusConverted
+	s.workRequests[requestIndex].Visibility = domain.WorkRequestVisibilityAwarded
+	s.revokeCompetingInvitesLocked(workRequest.ID, "", now)
+	for index := range s.interests {
+		if s.interests[index].WorkRequestID != workRequest.ID || s.interests[index].Status != domain.OpportunityInterestStatusInterested {
+			continue
+		}
+		if index == interestIndex {
+			s.interests[index].Status = domain.OpportunityInterestStatusAwarded
+		} else {
+			s.interests[index].Status = domain.OpportunityInterestStatusLost
+		}
+		s.interests[index].UpdatedAt = now
+	}
 	return project, nil
 }
 
@@ -642,14 +812,22 @@ func (s *MemoryStore) GetProjectDetailForHomeowner(_ context.Context, homeownerU
 		appointments := s.listAppointmentsForProjectLocked(project.ID)
 		invoices := s.listInvoicesForProjectLocked(project.ID)
 		messages := s.listMessagesForProjectLocked(project.ID, false)
+		completionClaims := s.listCompletionClaimsForProjectLocked(project.ID)
+		workUpdates := s.listProjectWorkUpdatesLocked(project.ID)
+		changeOrders := s.listChangeOrdersForProjectLocked(project.ID)
+		warranties := s.listProjectWarrantiesLocked(project.ID)
 		return domain.ProjectDetail{
-			ViewerRole:   "homeowner",
-			Item:         item,
-			Estimates:    estimates,
-			Appointments: appointments,
-			Invoices:     invoices,
-			Messages:     messages,
-			Timeline:     buildSyntheticTimeline(item, estimates, appointments, invoices, messages),
+			ViewerRole:       "homeowner",
+			Item:             item,
+			Estimates:        estimates,
+			Appointments:     appointments,
+			Invoices:         invoices,
+			Messages:         messages,
+			CompletionClaims: completionClaims,
+			WorkUpdates:      workUpdates,
+			ChangeOrders:     changeOrders,
+			Warranties:       warranties,
+			Timeline:         buildSyntheticTimeline(item, estimates, appointments, invoices, messages, completionClaims, workUpdates, changeOrders, warranties),
 		}, nil
 	}
 	return domain.ProjectDetail{}, ErrProjectNotFound
@@ -683,14 +861,22 @@ func (s *MemoryStore) GetProjectDetailForContractor(ctx context.Context, contrac
 		appointments := s.listAppointmentsForProjectLocked(project.ID)
 		invoices := s.listInvoicesForProjectLocked(project.ID)
 		messages := s.listMessagesForProjectLocked(project.ID, true)
+		completionClaims := s.listCompletionClaimsForProjectLocked(project.ID)
+		workUpdates := s.listProjectWorkUpdatesLocked(project.ID)
+		changeOrders := s.listChangeOrdersForProjectLocked(project.ID)
+		warranties := s.listProjectWarrantiesLocked(project.ID)
 		return domain.ProjectDetail{
-			ViewerRole:   "contractor",
-			Item:         item,
-			Estimates:    estimates,
-			Appointments: appointments,
-			Invoices:     invoices,
-			Messages:     messages,
-			Timeline:     buildSyntheticTimeline(item, estimates, appointments, invoices, messages),
+			ViewerRole:       "contractor",
+			Item:             item,
+			Estimates:        estimates,
+			Appointments:     appointments,
+			Invoices:         invoices,
+			Messages:         messages,
+			CompletionClaims: completionClaims,
+			WorkUpdates:      workUpdates,
+			ChangeOrders:     changeOrders,
+			Warranties:       warranties,
+			Timeline:         buildSyntheticTimeline(item, estimates, appointments, invoices, messages, completionClaims, workUpdates, changeOrders, warranties),
 		}, nil
 	}
 	return domain.ProjectDetail{}, ErrProjectNotFound
@@ -788,6 +974,7 @@ func (s *MemoryStore) CreateAppointment(_ context.Context, input CreateAppointme
 		return domain.Appointment{}, ErrForbidden
 	}
 
+	now := time.Now().UTC()
 	appointment := domain.Appointment{
 		ID:              newID("apt"),
 		ProjectID:       project.ID,
@@ -796,8 +983,9 @@ func (s *MemoryStore) CreateAppointment(_ context.Context, input CreateAppointme
 		Notes:           strings.TrimSpace(input.Notes),
 		StartsAt:        input.StartsAt.UTC(),
 		EndsAt:          input.EndsAt.UTC(),
-		Status:          domain.AppointmentStatusScheduled,
-		CreatedAt:       time.Now().UTC(),
+		Status:          domain.AppointmentStatusProposed,
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}
 
 	s.appointments = append(s.appointments, appointment)
@@ -811,11 +999,13 @@ func (s *MemoryStore) ListAppointmentsForProject(_ context.Context, projectID st
 }
 
 func (s *MemoryStore) CreateInvoice(_ context.Context, input CreateInvoiceInput) (domain.Invoice, error) {
+	allocations, ok := normalizeInvoiceAllocations(input.Allocations, input.AmountCents)
 	if strings.TrimSpace(input.ContractorUserID) == "" ||
 		strings.TrimSpace(input.ProjectID) == "" ||
 		strings.TrimSpace(input.Summary) == "" ||
 		input.AmountCents <= 0 ||
-		input.DueAt.IsZero() {
+		input.DueAt.IsZero() ||
+		!ok {
 		return domain.Invoice{}, ErrInvalidInput
 	}
 
@@ -829,10 +1019,19 @@ func (s *MemoryStore) CreateInvoice(_ context.Context, input CreateInvoiceInput)
 	if !s.userBelongsToOrganizationLocked(input.ContractorUserID, project.ContractorOrgID) {
 		return domain.Invoice{}, ErrForbidden
 	}
+	resolvedAllocations, err := s.resolveInvoiceAllocationsLocked(project, allocations)
+	if err != nil {
+		return domain.Invoice{}, err
+	}
 
 	now := time.Now().UTC()
+	invoiceID := newID("inv")
+	for index := range resolvedAllocations {
+		resolvedAllocations[index].ID = newID("ial")
+		resolvedAllocations[index].InvoiceID = invoiceID
+	}
 	invoice := domain.Invoice{
-		ID:                     newID("inv"),
+		ID:                     invoiceID,
 		ProjectID:              project.ID,
 		ContractorOrgID:        project.ContractorOrgID,
 		Summary:                strings.TrimSpace(input.Summary),
@@ -842,6 +1041,7 @@ func (s *MemoryStore) CreateInvoice(_ context.Context, input CreateInvoiceInput)
 		OutstandingAmountCents: input.AmountCents,
 		Status:                 domain.InvoiceStatusSent,
 		DueAt:                  input.DueAt.UTC(),
+		Allocations:            resolvedAllocations,
 		Payments:               []domain.Payment{},
 		CreatedAt:              now,
 		UpdatedAt:              now,
@@ -852,11 +1052,81 @@ func (s *MemoryStore) CreateInvoice(_ context.Context, input CreateInvoiceInput)
 	return invoice, nil
 }
 
+func (s *MemoryStore) resolveInvoiceAllocationsLocked(project domain.Project, inputs []InvoiceAllocationInput) ([]domain.InvoiceAllocation, error) {
+	var approvedScope int64
+	for _, estimate := range s.estimates {
+		if estimate.ProjectID == project.ID && estimate.Status == domain.EstimateStatusApproved {
+			approvedScope += estimate.TotalAmountCents
+		}
+	}
+	for _, changeOrder := range s.changeOrders {
+		if changeOrder.ProjectID == project.ID && changeOrder.Status == domain.ChangeOrderStatusApproved {
+			approvedScope += changeOrder.TotalDeltaCents
+		}
+	}
+	var alreadyInvoiced int64
+	var requested int64
+	for _, invoice := range s.invoices {
+		if invoice.ProjectID == project.ID {
+			alreadyInvoiced += invoice.AmountCents
+		}
+	}
+	for _, input := range inputs {
+		requested += input.AmountCents
+	}
+	if approvedScope <= 0 || requested > approvedScope-alreadyInvoiced {
+		return nil, ErrInvoiceScopeUnavailable
+	}
+	resolved := make([]domain.InvoiceAllocation, 0, len(inputs))
+	for _, input := range inputs {
+		var label string
+		var approvedAmount int64
+		switch input.SourceType {
+		case domain.InvoiceScopeEstimate:
+			for _, estimate := range s.estimates {
+				if estimate.ID == input.SourceID && estimate.ProjectID == project.ID && estimate.Status == domain.EstimateStatusApproved {
+					label, approvedAmount = estimate.Summary, estimate.TotalAmountCents
+					break
+				}
+			}
+		case domain.InvoiceScopeChangeOrder:
+			for _, changeOrder := range s.changeOrders {
+				if changeOrder.ID == input.SourceID && changeOrder.ProjectID == project.ID && changeOrder.Status == domain.ChangeOrderStatusApproved {
+					label, approvedAmount = changeOrder.Summary, changeOrder.TotalDeltaCents
+					break
+				}
+			}
+		}
+		if approvedAmount <= 0 {
+			return nil, ErrInvoiceScopeUnavailable
+		}
+		var alreadyAllocated int64
+		for _, invoice := range s.invoices {
+			if invoice.ProjectID != project.ID {
+				continue
+			}
+			for _, allocation := range invoice.Allocations {
+				if allocation.SourceType == input.SourceType && allocation.SourceID == input.SourceID {
+					alreadyAllocated += allocation.AmountCents
+				}
+			}
+		}
+		if input.AmountCents > approvedAmount-alreadyAllocated {
+			return nil, ErrInvoiceScopeUnavailable
+		}
+		resolved = append(resolved, domain.InvoiceAllocation{
+			SourceType: input.SourceType, SourceID: input.SourceID, SourceLabel: label, AmountCents: input.AmountCents,
+		})
+	}
+	return resolved, nil
+}
+
 func (s *MemoryStore) RecordInvoicePayment(_ context.Context, input RecordInvoicePaymentInput) (domain.Invoice, error) {
+	method, reference, note, validDetails := normalizeManualPaymentDetails(input.Method, input.Reference, input.Note)
 	if strings.TrimSpace(input.HomeownerUserID) == "" ||
 		strings.TrimSpace(input.ProjectID) == "" ||
 		strings.TrimSpace(input.InvoiceID) == "" ||
-		input.AmountCents <= 0 {
+		input.AmountCents <= 0 || !validDetails {
 		return domain.Invoice{}, ErrInvalidInput
 	}
 
@@ -884,12 +1154,27 @@ func (s *MemoryStore) RecordInvoicePayment(_ context.Context, input RecordInvoic
 		}
 
 		now := time.Now().UTC()
+		for attemptIndex := range s.paymentAttempts {
+			attempt := &s.paymentAttempts[attemptIndex]
+			if attempt.InvoiceID != s.invoices[idx].ID || attempt.Status != domain.PaymentAttemptPending {
+				continue
+			}
+			if attempt.CheckoutExpiresAt != nil && !attempt.CheckoutExpiresAt.After(now) {
+				attempt.Status = domain.PaymentAttemptCanceled
+				attempt.UpdatedAt = now
+				continue
+			}
+			return domain.Invoice{}, ErrPaymentCheckoutInProgress
+		}
 		payment := domain.Payment{
 			ID:          newID("pay"),
 			InvoiceID:   s.invoices[idx].ID,
 			PayerUserID: strings.TrimSpace(input.HomeownerUserID),
 			AmountCents: input.AmountCents,
-			Note:        strings.TrimSpace(input.Note),
+			Source:      "manual",
+			Method:      method,
+			Reference:   reference,
+			Note:        note,
 			PaidAt:      now,
 			CreatedAt:   now,
 		}
@@ -991,6 +1276,38 @@ func (s *MemoryStore) userBelongsToOrganizationLocked(userID string, organizatio
 		}
 	}
 	return false
+}
+
+func (s *MemoryStore) organizationByIDLocked(organizationID string) (domain.Organization, bool) {
+	for _, organization := range s.organizations {
+		if organization.ID == organizationID {
+			return organization, true
+		}
+	}
+	return domain.Organization{}, false
+}
+
+func (s *MemoryStore) opportunityInterestCountLocked(workRequestID string) int {
+	count := 0
+	for _, interest := range s.interests {
+		if interest.WorkRequestID == workRequestID && interest.Status == domain.OpportunityInterestStatusInterested {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *MemoryStore) opportunityInterestsForOrganizationsLocked(workRequestID string, organizationIDs map[string]struct{}) []domain.OpportunityInterest {
+	out := make([]domain.OpportunityInterest, 0)
+	for _, interest := range s.interests {
+		if interest.WorkRequestID != workRequestID {
+			continue
+		}
+		if _, ok := organizationIDs[interest.ContractorOrgID]; ok {
+			out = append(out, interest)
+		}
+	}
+	return out
 }
 
 func (s *MemoryStore) workRequestByIDLocked(workRequestID string) (domain.WorkRequest, bool) {

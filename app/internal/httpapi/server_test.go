@@ -14,8 +14,91 @@ import (
 
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/config"
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/domain"
+	"github.com/Fuzzyslippers412/Mycasapro/app/internal/filestore"
+	paymentprovider "github.com/Fuzzyslippers412/Mycasapro/app/internal/payment"
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/store"
 )
+
+type fakePaymentProvider struct {
+	account       paymentprovider.ConnectedAccount
+	link          paymentprovider.OnboardingLink
+	createCalls   int
+	getCalls      int
+	linkCalls     int
+	lastCreate    paymentprovider.CreateConnectedAccountInput
+	checkout      paymentprovider.CheckoutSession
+	checkoutCalls int
+	lastCheckout  paymentprovider.CreateCheckoutSessionInput
+	webhook       paymentprovider.WebhookEvent
+	webhookErr    error
+	webhookCalls  int
+}
+
+type checkoutTestStore struct {
+	store.Store
+	preparation store.InvoiceCheckoutPreparation
+	attached    domain.PaymentAttempt
+}
+
+type webhookTestStore struct {
+	store.Store
+	result store.ApplyProviderPaymentResult
+	err    error
+	input  store.ApplyProviderPaymentInput
+	calls  int
+}
+
+func (s *webhookTestStore) ApplyProviderPayment(_ context.Context, input store.ApplyProviderPaymentInput) (store.ApplyProviderPaymentResult, error) {
+	s.calls++
+	s.input = input
+	return s.result, s.err
+}
+
+func (s *checkoutTestStore) PrepareInvoiceCheckout(context.Context, store.PrepareInvoiceCheckoutInput) (store.InvoiceCheckoutPreparation, error) {
+	preparation := s.preparation
+	if s.attached.ID != "" {
+		preparation.Attempt = s.attached
+	}
+	return preparation, nil
+}
+
+func (s *checkoutTestStore) AttachInvoiceCheckoutSession(_ context.Context, input store.AttachInvoiceCheckoutSessionInput) (domain.PaymentAttempt, error) {
+	attempt := s.preparation.Attempt
+	attempt.ProviderSessionID = input.ProviderSessionID
+	attempt.CheckoutURL = input.CheckoutURL
+	expiresAt := input.ExpiresAt
+	attempt.CheckoutExpiresAt = &expiresAt
+	attempt.UpdatedAt = input.Now
+	s.attached = attempt
+	return attempt, nil
+}
+
+func (p *fakePaymentProvider) CreateConnectedAccount(_ context.Context, input paymentprovider.CreateConnectedAccountInput) (paymentprovider.ConnectedAccount, error) {
+	p.createCalls++
+	p.lastCreate = input
+	return p.account, nil
+}
+
+func (p *fakePaymentProvider) GetConnectedAccount(_ context.Context, _ string) (paymentprovider.ConnectedAccount, error) {
+	p.getCalls++
+	return p.account, nil
+}
+
+func (p *fakePaymentProvider) CreateOnboardingLink(_ context.Context, _ paymentprovider.CreateOnboardingLinkInput) (paymentprovider.OnboardingLink, error) {
+	p.linkCalls++
+	return p.link, nil
+}
+
+func (p *fakePaymentProvider) CreateCheckoutSession(_ context.Context, input paymentprovider.CreateCheckoutSessionInput) (paymentprovider.CheckoutSession, error) {
+	p.checkoutCalls++
+	p.lastCheckout = input
+	return p.checkout, nil
+}
+
+func (p *fakePaymentProvider) ParseWebhook(_ []byte, _ string) (paymentprovider.WebhookEvent, error) {
+	p.webhookCalls++
+	return p.webhook, p.webhookErr
+}
 
 func newTestServer() *http.Server {
 	return newSecuredTestServer(testConfig(), store.NewMemoryStore())
@@ -23,6 +106,10 @@ func newTestServer() *http.Server {
 
 func newSecuredTestServer(cfg config.Config, repository store.Store) *http.Server {
 	server := NewServerWithStore(cfg, repository)
+	return secureTestServer(server)
+}
+
+func secureTestServer(server *http.Server) *http.Server {
 	securedHandler := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scope, actorID, scoped := scopedActorPath(r.URL.Path)
@@ -50,6 +137,55 @@ func testConfig() config.Config {
 		WebURL:         "http://localhost:3000",
 		AllowedOrigins: []string{"http://localhost:3000"},
 	}
+}
+
+func publishWorkRequestForTest(t *testing.T, server *http.Server, homeownerID string, workRequestID string) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPatch,
+		"/api/v1/homeowners/"+homeownerID+"/work-requests/"+workRequestID+"/visibility",
+		bytes.NewBufferString(`{"visibility":"qualified_marketplace"}`))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	server.Handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("publish work request: got=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func expressOpportunityInterestForTest(t *testing.T, server *http.Server, contractorID string, organizationID string, workRequestID string) domain.OpportunityInterest {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPost,
+		"/api/v1/contractors/"+contractorID+"/organizations/"+organizationID+"/opportunities/"+workRequestID+"/interest",
+		bytes.NewBufferString(`{"message":"Available to review the job."}`))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	server.Handler.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("express opportunity interest: got=%d body=%s", response.Code, response.Body.String())
+	}
+	var interest domain.OpportunityInterest
+	if err := json.Unmarshal(response.Body.Bytes(), &interest); err != nil {
+		t.Fatalf("unmarshal opportunity interest: %v", err)
+	}
+	return interest
+}
+
+func awardOpportunityForTest(t *testing.T, server *http.Server, homeownerID string, workRequestID string, interestID string) domain.Project {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"interest_id": interestID})
+	request := httptest.NewRequest(http.MethodPost,
+		"/api/v1/homeowners/"+homeownerID+"/work-requests/"+workRequestID+"/awards", bytes.NewBuffer(body))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	server.Handler.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("award opportunity: got=%d body=%s", response.Code, response.Body.String())
+	}
+	var project domain.Project
+	if err := json.Unmarshal(response.Body.Bytes(), &project); err != nil {
+		t.Fatalf("unmarshal awarded project: %v", err)
+	}
+	return project
 }
 
 func TestRegisterCurrentUserAndLogout(t *testing.T) {
@@ -109,6 +245,300 @@ func TestScopedRoutesRequireMatchingAuthenticatedUser(t *testing.T) {
 	}
 }
 
+func TestContractorPaymentOnboardingCreatesAndRefreshesConnectedAccount(t *testing.T) {
+	repository := store.NewMemoryStore()
+	organization, err := repository.CreateOrganization(context.Background(), store.CreateOrganizationInput{
+		ContractorUserID: "contractor-payments",
+		Name:             "Bodhan Home Services",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &fakePaymentProvider{
+		account: paymentprovider.ConnectedAccount{ID: "acct_bodhan", DetailsSubmitted: true, ChargesEnabled: true, PayoutsEnabled: true},
+		link:    paymentprovider.OnboardingLink{URL: "https://connect.stripe.test/onboard", ExpiresAt: time.Now().UTC().Add(time.Hour)},
+	}
+	cfg := testConfig()
+	cfg.PaymentsProvider = "stripe"
+	cfg.WebURL = "https://home.example.com"
+	server := secureTestServer(NewServerWithPaymentProvider(cfg, repository, filestore.NewMemoryStore(), provider))
+
+	onboardRequest := httptest.NewRequest(http.MethodPost,
+		"/api/v1/contractors/contractor-payments/organizations/"+organization.ID+"/payment-account/onboarding",
+		bytes.NewBufferString(`{"country":"us"}`))
+	onboardRequest.Header.Set("Content-Type", "application/json")
+	onboardResponse := httptest.NewRecorder()
+	server.Handler.ServeHTTP(onboardResponse, onboardRequest)
+	if onboardResponse.Code != http.StatusCreated {
+		t.Fatalf("onboarding failed: got=%d body=%s", onboardResponse.Code, onboardResponse.Body.String())
+	}
+	if provider.createCalls != 1 || provider.linkCalls != 1 || provider.lastCreate.IdempotencyKey != "mycasapro-connect-"+organization.ID+"-v1" {
+		t.Fatalf("unexpected provider calls: %+v", provider)
+	}
+	if strings.Contains(onboardResponse.Body.String(), "acct_bodhan") {
+		t.Fatal("provider account identifiers must not be exposed to the browser")
+	}
+	var onboarding struct {
+		Organization  domain.Organization `json:"organization"`
+		OnboardingURL string              `json:"onboarding_url"`
+	}
+	if err := json.Unmarshal(onboardResponse.Body.Bytes(), &onboarding); err != nil {
+		t.Fatal(err)
+	}
+	if onboarding.OnboardingURL != provider.link.URL || !onboarding.Organization.PaymentReady {
+		t.Fatalf("unexpected onboarding response: %+v", onboarding)
+	}
+
+	statusRequest := httptest.NewRequest(http.MethodGet,
+		"/api/v1/contractors/contractor-payments/organizations/"+organization.ID+"/payment-account", nil)
+	statusResponse := httptest.NewRecorder()
+	server.Handler.ServeHTTP(statusResponse, statusRequest)
+	if statusResponse.Code != http.StatusOK {
+		t.Fatalf("payment status failed: got=%d body=%s", statusResponse.Code, statusResponse.Body.String())
+	}
+	if provider.getCalls != 1 {
+		t.Fatalf("expected provider status refresh, got %d calls", provider.getCalls)
+	}
+
+	retryRequest := httptest.NewRequest(http.MethodPost,
+		"/api/v1/contractors/contractor-payments/organizations/"+organization.ID+"/payment-account/onboarding",
+		bytes.NewBufferString(`{}`))
+	retryResponse := httptest.NewRecorder()
+	server.Handler.ServeHTTP(retryResponse, retryRequest)
+	if retryResponse.Code != http.StatusCreated {
+		t.Fatalf("onboarding retry failed: got=%d body=%s", retryResponse.Code, retryResponse.Body.String())
+	}
+	if provider.createCalls != 1 {
+		t.Fatalf("onboarding retry created a duplicate connected account: %d", provider.createCalls)
+	}
+}
+
+func TestHomeownerInvoiceCheckoutUsesExactOutstandingBalanceAndReusesSession(t *testing.T) {
+	now := time.Now().UTC()
+	repository := &checkoutTestStore{
+		Store: store.NewMemoryStore(),
+		preparation: store.InvoiceCheckoutPreparation{
+			Attempt: domain.PaymentAttempt{
+				ID: "pat-invoice", InvoiceID: "inv-invoice", ProjectID: "proj-invoice",
+				HomeownerUserID: "homeowner-invoice", ContractorOrgID: "org-invoice",
+				Provider: "stripe", AmountCents: 24500, Currency: "usd",
+				Status: domain.PaymentAttemptPending, CreatedAt: now, UpdatedAt: now,
+			},
+			Invoice:      domain.Invoice{ID: "inv-invoice", ProjectID: "proj-invoice", Summary: "Install seven locks", OutstandingAmountCents: 24500},
+			Organization: domain.Organization{ID: "org-invoice", PaymentAccountID: "acct_bodhan", PaymentReady: true},
+		},
+	}
+	provider := &fakePaymentProvider{checkout: paymentprovider.CheckoutSession{
+		ID: "cs_invoice", URL: "https://checkout.stripe.test/pay", ExpiresAt: now.Add(time.Hour),
+	}}
+	cfg := testConfig()
+	cfg.WebURL = "https://home.example.com"
+	cfg.PaymentsProvider = "stripe"
+	cfg.StripeSecretKey = "sk_test_example"
+	cfg.StripeWebhookSecret = "whsec_example"
+	cfg.StripeCurrency = "usd"
+	server := secureTestServer(NewServerWithPaymentProvider(cfg, repository, filestore.NewMemoryStore(), provider))
+	path := "/api/v1/homeowners/homeowner-invoice/projects/proj-invoice/invoices/inv-invoice/checkout"
+
+	request := httptest.NewRequest(http.MethodPost, path, nil)
+	response := httptest.NewRecorder()
+	server.Handler.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("checkout failed: got=%d body=%s", response.Code, response.Body.String())
+	}
+	if provider.checkoutCalls != 1 || provider.lastCheckout.AmountCents != 24500 || provider.lastCheckout.DestinationAccountID != "acct_bodhan" {
+		t.Fatalf("provider checkout mismatch: %+v", provider.lastCheckout)
+	}
+	if provider.lastCheckout.IdempotencyKey != "mycasapro-checkout-pat-invoice-v1" {
+		t.Fatalf("checkout idempotency key mismatch: %s", provider.lastCheckout.IdempotencyKey)
+	}
+	if strings.Contains(response.Body.String(), "cs_invoice") || strings.Contains(response.Body.String(), "acct_bodhan") {
+		t.Fatal("provider identifiers must not be exposed to the browser")
+	}
+
+	retryRequest := httptest.NewRequest(http.MethodPost, path, nil)
+	retryResponse := httptest.NewRecorder()
+	server.Handler.ServeHTTP(retryResponse, retryRequest)
+	if retryResponse.Code != http.StatusOK {
+		t.Fatalf("checkout retry failed: got=%d body=%s", retryResponse.Code, retryResponse.Body.String())
+	}
+	if provider.checkoutCalls != 1 {
+		t.Fatalf("valid checkout session should be reused, got %d provider calls", provider.checkoutCalls)
+	}
+}
+
+func TestStripeWebhookAppliesOnlyVerifiedProviderEvent(t *testing.T) {
+	now := time.Now().UTC()
+	repository := &webhookTestStore{Store: store.NewMemoryStore()}
+	provider := &fakePaymentProvider{webhook: paymentprovider.WebhookEvent{
+		ID: "evt_verified", Type: paymentprovider.EventPaymentIntentSucceeded,
+		ProviderPaymentID: "pi_verified", AmountCents: 24500, Currency: "usd", OccurredAt: now,
+		Metadata: map[string]string{
+			"mycasapro_attempt_id": "pat-invoice", "mycasapro_invoice_id": "inv-invoice",
+			"mycasapro_project_id": "proj-invoice", "mycasapro_homeowner_id": "homeowner-invoice",
+		},
+	}}
+	cfg := testConfig()
+	cfg.PaymentsProvider = "stripe"
+	cfg.StripeSecretKey = "sk_test_example"
+	cfg.StripeWebhookSecret = "whsec_example"
+	server := NewServerWithPaymentProvider(cfg, repository, filestore.NewMemoryStore(), provider)
+
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/stripe", bytes.NewBufferString(`{"id":"evt_verified"}`))
+	request.Header.Set("Stripe-Signature", "signed")
+	response := httptest.NewRecorder()
+	server.Handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("webhook failed: got=%d body=%s", response.Code, response.Body.String())
+	}
+	if provider.webhookCalls != 1 || repository.calls != 1 {
+		t.Fatalf("expected one parse and apply call: provider=%d store=%d", provider.webhookCalls, repository.calls)
+	}
+	if repository.input.AttemptID != "pat-invoice" || repository.input.ProviderPaymentID != "pi_verified" ||
+		repository.input.AmountCents != 24500 || len(repository.input.PayloadSHA256) != 64 {
+		t.Fatalf("webhook input mismatch: %+v", repository.input)
+	}
+}
+
+func TestStripeWebhookRejectsInvalidSignatureAndIgnoresUnrelatedEvents(t *testing.T) {
+	cfg := testConfig()
+	cfg.PaymentsProvider = "stripe"
+	cfg.StripeSecretKey = "sk_test_example"
+	cfg.StripeWebhookSecret = "whsec_example"
+
+	repository := &webhookTestStore{Store: store.NewMemoryStore()}
+	invalidProvider := &fakePaymentProvider{webhookErr: errors.New("invalid signature")}
+	server := NewServerWithPaymentProvider(cfg, repository, filestore.NewMemoryStore(), invalidProvider)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/stripe", bytes.NewBufferString(`{"id":"bad"}`))
+	request.Header.Set("Stripe-Signature", "bad")
+	response := httptest.NewRecorder()
+	server.Handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || repository.calls != 0 {
+		t.Fatalf("invalid signature should not reach store: got=%d calls=%d body=%s", response.Code, repository.calls, response.Body.String())
+	}
+
+	repository = &webhookTestStore{Store: store.NewMemoryStore()}
+	ignoredProvider := &fakePaymentProvider{webhook: paymentprovider.WebhookEvent{ID: "evt_other", Type: "account.updated", OccurredAt: time.Now().UTC()}}
+	server = NewServerWithPaymentProvider(cfg, repository, filestore.NewMemoryStore(), ignoredProvider)
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/stripe", bytes.NewBufferString(`{"id":"evt_other"}`))
+	request.Header.Set("Stripe-Signature", "signed")
+	response = httptest.NewRecorder()
+	server.Handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || repository.calls != 0 || !strings.Contains(response.Body.String(), `"ignored":true`) {
+		t.Fatalf("unrelated event was not ignored safely: got=%d calls=%d body=%s", response.Code, repository.calls, response.Body.String())
+	}
+}
+
+func TestLoginRateLimit(t *testing.T) {
+	server := newRawTestServer()
+	body := `{"email":"nobody@example.com","password":"wrong-password"}`
+
+	for attempt := 0; attempt < loginRateLimitAttempts; attempt++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		server.Handler.ServeHTTP(resp, req)
+
+		if resp.Code == http.StatusTooManyRequests {
+			t.Fatalf("rate limited too early at attempt %d: %s", attempt+1, resp.Body.String())
+		}
+		if resp.Code != http.StatusUnauthorized {
+			t.Fatalf("expected unauthorized before limit, got=%d body=%s", resp.Code, resp.Body.String())
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	resp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected rate limit after %d attempts, got=%d body=%s", loginRateLimitAttempts, resp.Code, resp.Body.String())
+	}
+	if strings.TrimSpace(resp.Header().Get("Retry-After")) == "" {
+		t.Fatalf("expected Retry-After header on rate limit response")
+	}
+}
+
+func TestRegisterRateLimit(t *testing.T) {
+	server := newRawTestServer()
+	body := `{"display_name":"Amina Diallo","email":"amina-rate@example.com","password":"correct-horse-battery","role":"homeowner"}`
+
+	for attempt := 0; attempt < registerRateLimitAttempts; attempt++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		server.Handler.ServeHTTP(resp, req)
+
+		if resp.Code == http.StatusTooManyRequests {
+			t.Fatalf("rate limited too early at attempt %d: %s", attempt+1, resp.Body.String())
+		}
+		if resp.Code != http.StatusCreated && resp.Code != http.StatusConflict {
+			t.Fatalf("expected created/conflict before limit, got=%d body=%s", resp.Code, resp.Body.String())
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	resp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected rate limit after %d attempts, got=%d body=%s", registerRateLimitAttempts, resp.Code, resp.Body.String())
+	}
+	if strings.TrimSpace(resp.Header().Get("Retry-After")) == "" {
+		t.Fatalf("expected Retry-After header on rate limit response")
+	}
+}
+
+func TestGuestInviteMutationRateLimit(t *testing.T) {
+	server := newRawTestServer()
+	path := "/api/v1/invites/private-token/messages"
+
+	for attempt := 0; attempt < inviteRateLimitAttempts; attempt++ {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{"body":"Checking the job status."}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		server.Handler.ServeHTTP(resp, req)
+
+		if resp.Code == http.StatusTooManyRequests {
+			t.Fatalf("guest mutation rate limited too early at attempt %d: %s", attempt+1, resp.Body.String())
+		}
+		if resp.Code != http.StatusNotFound {
+			t.Fatalf("expected invalid invite to remain not found before limit, got=%d body=%s", resp.Code, resp.Body.String())
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{"body":"Checking the job status."}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected guest mutation rate limit after %d attempts, got=%d body=%s", inviteRateLimitAttempts, resp.Code, resp.Body.String())
+	}
+	if strings.TrimSpace(resp.Header().Get("Retry-After")) == "" {
+		t.Fatal("expected Retry-After header on guest mutation rate limit response")
+	}
+
+	// Limits are isolated per private link so abuse of one link does not block another contractor.
+	isolatedReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/another-private-token/messages", bytes.NewBufferString(`{"body":"Different job."}`))
+	isolatedReq.Header.Set("Content-Type", "application/json")
+	isolatedResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(isolatedResp, isolatedReq)
+	if isolatedResp.Code != http.StatusNotFound {
+		t.Fatalf("expected a different invite token to have its own limit, got=%d body=%s", isolatedResp.Code, isolatedResp.Body.String())
+	}
+
+	// Read-only status checks remain available while a mutation key is limited.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/invites/private-token", nil)
+	getResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(getResp, getReq)
+	if getResp.Code != http.StatusNotFound {
+		t.Fatalf("expected invite reads to bypass the mutation limit, got=%d body=%s", getResp.Code, getResp.Body.String())
+	}
+}
+
 func TestHealthRoute(t *testing.T) {
 	server := newTestServer()
 
@@ -145,6 +575,45 @@ func TestHealthRouteFailsWhenStoreIsUnavailable(t *testing.T) {
 	server.Handler.ServeHTTP(resp, req)
 	if resp.Code != http.StatusServiceUnavailable || !strings.Contains(resp.Body.String(), `"ok":false`) {
 		t.Fatalf("unhealthy store response: got=%d body=%s", resp.Code, resp.Body.String())
+	}
+}
+
+type failingDashboardStore struct {
+	store.Store
+}
+
+func (f failingDashboardStore) GetHomeownerDashboard(context.Context, string) (domain.HomeownerDashboard, error) {
+	return domain.HomeownerDashboard{}, errors.New("dial tcp 10.0.0.7:5432: connect: connection refused")
+}
+
+func TestRequestsIncludeRequestIDHeader(t *testing.T) {
+	server := newRawTestServer()
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	resp := httptest.NewRecorder()
+
+	server.Handler.ServeHTTP(resp, req)
+
+	requestID := strings.TrimSpace(resp.Header().Get("X-Request-Id"))
+	if requestID == "" {
+		t.Fatal("expected X-Request-Id header")
+	}
+}
+
+func TestInternalErrorsAreSanitized(t *testing.T) {
+	server := newSecuredTestServer(testConfig(), failingDashboardStore{Store: store.NewMemoryStore()})
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/homeowner-1/dashboard", nil)
+	resp := httptest.NewRecorder()
+
+	server.Handler.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusInternalServerError {
+		t.Fatalf("expected internal error status, got=%d body=%s", resp.Code, resp.Body.String())
+	}
+	if strings.Contains(resp.Body.String(), "dial tcp") {
+		t.Fatalf("response leaked internal error details: %s", resp.Body.String())
+	}
+	if !strings.Contains(resp.Body.String(), "dashboard is temporarily unavailable") {
+		t.Fatalf("expected sanitized dashboard error, got=%s", resp.Body.String())
 	}
 }
 
@@ -407,7 +876,7 @@ func TestListPropertiesEmptyState(t *testing.T) {
 	}
 }
 
-func TestContractorDashboardCanConvertRequestToProject(t *testing.T) {
+func TestHomeownerControlsMarketplaceVisibilityAndAwards(t *testing.T) {
 	server := newTestServer()
 	homeownerID := "homeowner-3"
 	contractorID := "contractor-1"
@@ -473,19 +942,33 @@ func TestContractorDashboardCanConvertRequestToProject(t *testing.T) {
 	if err := json.Unmarshal(dashboardResp.Body.Bytes(), &dashboard); err != nil {
 		t.Fatalf("unmarshal contractor dashboard: %v", err)
 	}
-	if dashboard.Summary.AvailableRequestCount != 1 {
-		t.Fatalf("available request count mismatch: got=%d", dashboard.Summary.AvailableRequestCount)
+	if dashboard.Summary.AvailableRequestCount != 0 {
+		t.Fatalf("private request leaked to contractor dashboard: got=%d", dashboard.Summary.AvailableRequestCount)
 	}
 
-	projectBody, _ := json.Marshal(map[string]string{
-		"work_request_id": createdRequest.ID,
-	})
-	projectReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/organizations/"+organization.ID+"/projects", bytes.NewBuffer(projectBody))
-	projectReq.Header.Set("Content-Type", "application/json")
-	projectResp := httptest.NewRecorder()
-	server.Handler.ServeHTTP(projectResp, projectReq)
-	if projectResp.Code != http.StatusCreated {
-		t.Fatalf("project status mismatch: got=%d body=%s", projectResp.Code, projectResp.Body.String())
+	publishWorkRequestForTest(t, server, homeownerID, createdRequest.ID)
+	dashboardResp = httptest.NewRecorder()
+	server.Handler.ServeHTTP(dashboardResp, dashboardReq)
+	if err := json.Unmarshal(dashboardResp.Body.Bytes(), &dashboard); err != nil {
+		t.Fatalf("unmarshal published contractor dashboard: %v", err)
+	}
+	if dashboard.Summary.AvailableRequestCount != 1 || len(dashboard.AvailableRequests) != 1 {
+		t.Fatalf("published request missing from contractor dashboard: %+v", dashboard.Summary)
+	}
+	if dashboard.AvailableRequests[0].Property.City != "Portland" || len(dashboard.AvailableRequests[0].WorkRequest.Attachments) != 0 {
+		t.Fatalf("marketplace opportunity was not redacted: %+v", dashboard.AvailableRequests[0])
+	}
+
+	interest := expressOpportunityInterestForTest(t, server, contractorID, organization.ID, createdRequest.ID)
+	interestsReq := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/"+homeownerID+"/work-requests/"+createdRequest.ID+"/interests", nil)
+	interestsResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(interestsResp, interestsReq)
+	if interestsResp.Code != http.StatusOK || !strings.Contains(interestsResp.Body.String(), organization.Name) {
+		t.Fatalf("homeowner interests response mismatch: got=%d body=%s", interestsResp.Code, interestsResp.Body.String())
+	}
+	project := awardOpportunityForTest(t, server, homeownerID, createdRequest.ID, interest.ID)
+	if project.ContractorOrgID != organization.ID {
+		t.Fatalf("awarded project organization mismatch: got=%s want=%s", project.ContractorOrgID, organization.ID)
 	}
 
 	dashboardResp = httptest.NewRecorder()
@@ -553,15 +1036,9 @@ func TestHomeownerProjectDetailAfterConversion(t *testing.T) {
 		t.Fatalf("unmarshal organization: %v", err)
 	}
 
-	projectReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/organizations/"+organization.ID+"/projects", bytes.NewBufferString(`{"work_request_id":"`+workRequest.ID+`"}`))
-	projectReq.Header.Set("Content-Type", "application/json")
-	projectResp := httptest.NewRecorder()
-	server.Handler.ServeHTTP(projectResp, projectReq)
-
-	var project domain.Project
-	if err := json.Unmarshal(projectResp.Body.Bytes(), &project); err != nil {
-		t.Fatalf("unmarshal project: %v", err)
-	}
+	publishWorkRequestForTest(t, server, homeownerID, workRequest.ID)
+	interest := expressOpportunityInterestForTest(t, server, contractorID, organization.ID, workRequest.ID)
+	project := awardOpportunityForTest(t, server, homeownerID, workRequest.ID, interest.ID)
 
 	detailReq := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/"+homeownerID+"/projects/"+project.ID, nil)
 	detailResp := httptest.NewRecorder()
@@ -637,15 +1114,9 @@ func TestEstimateWorkflowRoutes(t *testing.T) {
 		t.Fatalf("unmarshal organization: %v", err)
 	}
 
-	projectReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/organizations/"+organization.ID+"/projects", bytes.NewBufferString(`{"work_request_id":"`+workRequest.ID+`"}`))
-	projectReq.Header.Set("Content-Type", "application/json")
-	projectResp := httptest.NewRecorder()
-	server.Handler.ServeHTTP(projectResp, projectReq)
-
-	var project domain.Project
-	if err := json.Unmarshal(projectResp.Body.Bytes(), &project); err != nil {
-		t.Fatalf("unmarshal project: %v", err)
-	}
+	publishWorkRequestForTest(t, server, homeownerID, workRequest.ID)
+	interest := expressOpportunityInterestForTest(t, server, contractorID, organization.ID, workRequest.ID)
+	project := awardOpportunityForTest(t, server, homeownerID, workRequest.ID, interest.ID)
 
 	estimateReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/estimates", bytes.NewBufferString(`{
 		"summary":"Replace strike plate and plane front door",
@@ -689,13 +1160,29 @@ func TestEstimateWorkflowRoutes(t *testing.T) {
 	if appointmentResp.Code != http.StatusCreated {
 		t.Fatalf("create appointment status mismatch: got=%d body=%s", appointmentResp.Code, appointmentResp.Body.String())
 	}
-
-	invoiceReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/invoices", bytes.NewBufferString(`{
-		"summary":"Deposit request for materials",
-		"notes":"Covers lockset and trim replacement parts.",
-		"amount_cents":6000,
-		"due_at":"2026-08-03T17:00:00Z"
+	var appointment domain.Appointment
+	if err := json.Unmarshal(appointmentResp.Body.Bytes(), &appointment); err != nil {
+		t.Fatalf("unmarshal appointment: %v", err)
+	}
+	if appointment.Status != domain.AppointmentStatusProposed {
+		t.Fatalf("appointment proposal status mismatch: got=%s", appointment.Status)
+	}
+	confirmAppointmentReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/projects/"+project.ID+"/appointments/"+appointment.ID+"/approve", bytes.NewBufferString(`{
+		"note":"Front gate will be open."
 	}`))
+	confirmAppointmentReq.Header.Set("Content-Type", "application/json")
+	confirmAppointmentResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(confirmAppointmentResp, confirmAppointmentReq)
+	if confirmAppointmentResp.Code != http.StatusOK {
+		t.Fatalf("confirm appointment status mismatch: got=%d body=%s", confirmAppointmentResp.Code, confirmAppointmentResp.Body.String())
+	}
+
+	invoiceBody, _ := json.Marshal(map[string]any{
+		"summary": "Deposit request for materials", "notes": "Covers lockset and trim replacement parts.",
+		"amount_cents": 6000, "due_at": "2026-08-03T17:00:00Z",
+		"allocations": []map[string]any{{"source_type": "estimate", "source_id": estimate.ID, "amount_cents": 6000}},
+	})
+	invoiceReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/invoices", bytes.NewBuffer(invoiceBody))
 	invoiceReq.Header.Set("Content-Type", "application/json")
 	invoiceResp := httptest.NewRecorder()
 	server.Handler.ServeHTTP(invoiceResp, invoiceReq)
@@ -707,9 +1194,14 @@ func TestEstimateWorkflowRoutes(t *testing.T) {
 	if err := json.Unmarshal(invoiceResp.Body.Bytes(), &invoice); err != nil {
 		t.Fatalf("unmarshal invoice: %v", err)
 	}
+	if len(invoice.Allocations) != 1 || invoice.Allocations[0].SourceID != estimate.ID {
+		t.Fatalf("invoice scope allocation mismatch: %+v", invoice.Allocations)
+	}
 
 	paymentReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/projects/"+project.ID+"/invoices/"+invoice.ID+"/payments", bytes.NewBufferString(`{
 		"amount_cents":6000,
+		"method":"bank_transfer",
+		"reference":"BANK-API-001",
 		"note":"Paid from the homeowner dashboard."
 	}`))
 	paymentReq.Header.Set("Content-Type", "application/json")
@@ -736,11 +1228,14 @@ func TestEstimateWorkflowRoutes(t *testing.T) {
 	if detail.Estimates[0].Status != domain.EstimateStatusApproved {
 		t.Fatalf("approved estimate mismatch: got=%s", detail.Estimates[0].Status)
 	}
-	if detail.Item.Project.Status != domain.ProjectStatusApproved {
+	if detail.Item.Project.Status != domain.ProjectStatusScheduled {
 		t.Fatalf("project status mismatch: got=%s", detail.Item.Project.Status)
 	}
 	if len(detail.Appointments) != 1 {
 		t.Fatalf("appointment count mismatch: got=%d", len(detail.Appointments))
+	}
+	if detail.Appointments[0].Status != domain.AppointmentStatusScheduled || detail.Appointments[0].DecisionNote != "Front gate will be open." {
+		t.Fatalf("confirmed appointment mismatch: %+v", detail.Appointments[0])
 	}
 	if len(detail.Invoices) != 1 {
 		t.Fatalf("invoice count mismatch: got=%d", len(detail.Invoices))
@@ -750,6 +1245,338 @@ func TestEstimateWorkflowRoutes(t *testing.T) {
 	}
 	if len(detail.Invoices[0].Payments) != 1 {
 		t.Fatalf("invoice payment count mismatch: got=%d", len(detail.Invoices[0].Payments))
+	}
+	if detail.Invoices[0].Payments[0].Method != "bank_transfer" || detail.Invoices[0].Payments[0].Reference != "BANK-API-001" || detail.Invoices[0].Payments[0].Source != "manual" {
+		t.Fatalf("invoice payment receipt details mismatch: %+v", detail.Invoices[0].Payments[0])
+	}
+	if len(detail.Invoices[0].Allocations) != 1 || detail.Invoices[0].Allocations[0].SourceID != estimate.ID {
+		t.Fatalf("invoice scope allocation missing from detail: %+v", detail.Invoices[0].Allocations)
+	}
+	cancelAppointmentReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/appointments/"+appointment.ID+"/cancel", bytes.NewBufferString(`{"note":"Parts shipment was delayed."}`))
+	cancelAppointmentReq.Header.Set("Content-Type", "application/json")
+	cancelAppointmentResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(cancelAppointmentResp, cancelAppointmentReq)
+	if cancelAppointmentResp.Code != http.StatusOK {
+		t.Fatalf("cancel appointment status mismatch: got=%d body=%s", cancelAppointmentResp.Code, cancelAppointmentResp.Body.String())
+	}
+	var cancelledAppointment domain.Appointment
+	if err := json.Unmarshal(cancelAppointmentResp.Body.Bytes(), &cancelledAppointment); err != nil {
+		t.Fatalf("unmarshal cancelled appointment: %v", err)
+	}
+	if cancelledAppointment.Status != domain.AppointmentStatusCancelled || cancelledAppointment.CancellationNote != "Parts shipment was delayed." {
+		t.Fatalf("cancelled appointment mismatch: %+v", cancelledAppointment)
+	}
+	postCancelDetailReq := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/"+homeownerID+"/projects/"+project.ID, nil)
+	postCancelDetailResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(postCancelDetailResp, postCancelDetailReq)
+	if postCancelDetailResp.Code != http.StatusOK {
+		t.Fatalf("post-cancel detail status mismatch: got=%d body=%s", postCancelDetailResp.Code, postCancelDetailResp.Body.String())
+	}
+	if err := json.Unmarshal(postCancelDetailResp.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("unmarshal post-cancel detail: %v", err)
+	}
+	if detail.Item.Project.Status != domain.ProjectStatusApproved || detail.Appointments[0].Status != domain.AppointmentStatusCancelled {
+		t.Fatalf("post-cancel project mismatch: %+v", detail)
+	}
+	startWorkReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/start", nil)
+	startWorkResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(startWorkResp, startWorkReq)
+	if startWorkResp.Code != http.StatusOK {
+		t.Fatalf("start work status mismatch: got=%d body=%s", startWorkResp.Code, startWorkResp.Body.String())
+	}
+	var startedProject domain.Project
+	if err := json.Unmarshal(startWorkResp.Body.Bytes(), &startedProject); err != nil {
+		t.Fatalf("unmarshal started project: %v", err)
+	}
+	if startedProject.Status != domain.ProjectStatusInProgress || startedProject.StartedAt == nil {
+		t.Fatalf("started project mismatch: %+v", startedProject)
+	}
+	progressReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/work-updates", bytes.NewBufferString(`{"kind":"progress","summary":"Removed the old lockset and confirmed the replacement dimensions."}`))
+	progressReq.Header.Set("Content-Type", "application/json")
+	progressResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(progressResp, progressReq)
+	if progressResp.Code != http.StatusCreated || !strings.Contains(progressResp.Body.String(), `"kind":"progress"`) {
+		t.Fatalf("progress update mismatch: got=%d body=%s", progressResp.Code, progressResp.Body.String())
+	}
+	blockedReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/work-updates", bytes.NewBufferString(`{"kind":"blocked","summary":"The replacement through-bolt is too short for this door."}`))
+	blockedReq.Header.Set("Content-Type", "application/json")
+	blockedResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(blockedResp, blockedReq)
+	if blockedResp.Code != http.StatusCreated || !strings.Contains(blockedResp.Body.String(), `"kind":"blocked"`) {
+		t.Fatalf("blocked update mismatch: got=%d body=%s", blockedResp.Code, blockedResp.Body.String())
+	}
+	blockedCompletionReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/completion-claims", bytes.NewBufferString(`{"summary":"This must not submit while blocked."}`))
+	blockedCompletionReq.Header.Set("Content-Type", "application/json")
+	blockedCompletionResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(blockedCompletionResp, blockedCompletionReq)
+	if blockedCompletionResp.Code != http.StatusConflict {
+		t.Fatalf("blocked completion was accepted: got=%d body=%s", blockedCompletionResp.Code, blockedCompletionResp.Body.String())
+	}
+	resumeReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/work-updates", bytes.NewBufferString(`{"kind":"resumed","summary":"The correct hardware arrived and installation resumed."}`))
+	resumeReq.Header.Set("Content-Type", "application/json")
+	resumeResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(resumeResp, resumeReq)
+	if resumeResp.Code != http.StatusCreated || !strings.Contains(resumeResp.Body.String(), `"kind":"resumed"`) {
+		t.Fatalf("resume update mismatch: got=%d body=%s", resumeResp.Code, resumeResp.Body.String())
+	}
+	changeOrderReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/change-orders", bytes.NewBufferString(`{
+		"summary":"Replace damaged strike plate",
+		"reason":"Hidden framing damage was found after removing the old lockset.",
+		"line_items":[{"label":"Additional labor","amount_cents":12500},{"label":"Strike plate","amount_cents":3500}]
+	}`))
+	changeOrderReq.Header.Set("Content-Type", "application/json")
+	changeOrderResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(changeOrderResp, changeOrderReq)
+	if changeOrderResp.Code != http.StatusCreated {
+		t.Fatalf("create change order mismatch: got=%d body=%s", changeOrderResp.Code, changeOrderResp.Body.String())
+	}
+	var changeOrder domain.ChangeOrder
+	if err := json.Unmarshal(changeOrderResp.Body.Bytes(), &changeOrder); err != nil {
+		t.Fatalf("unmarshal change order: %v", err)
+	}
+	if changeOrder.TotalDeltaCents != 16000 || changeOrder.Status != domain.ChangeOrderStatusProposed {
+		t.Fatalf("change order mismatch: %+v", changeOrder)
+	}
+	pendingChangeCompletionReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/completion-claims", bytes.NewBufferString(`{"summary":"Must wait for scope approval."}`))
+	pendingChangeCompletionReq.Header.Set("Content-Type", "application/json")
+	pendingChangeCompletionResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(pendingChangeCompletionResp, pendingChangeCompletionReq)
+	if pendingChangeCompletionResp.Code != http.StatusConflict {
+		t.Fatalf("completion bypassed pending change order: got=%d body=%s", pendingChangeCompletionResp.Code, pendingChangeCompletionResp.Body.String())
+	}
+	approveChangeReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/projects/"+project.ID+"/change-orders/"+changeOrder.ID+"/approve", bytes.NewBufferString(`{"note":"Proceed with the repair."}`))
+	approveChangeReq.Header.Set("Content-Type", "application/json")
+	approveChangeResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(approveChangeResp, approveChangeReq)
+	if approveChangeResp.Code != http.StatusOK || !strings.Contains(approveChangeResp.Body.String(), `"status":"approved"`) {
+		t.Fatalf("approve change order mismatch: got=%d body=%s", approveChangeResp.Code, approveChangeResp.Body.String())
+	}
+
+	completionReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/completion-claims", bytes.NewBufferString(`{
+		"summary":"Adjusted the strike plate, planed the door edge, tested the deadbolt, and cleaned the entry."
+	}`))
+	completionReq.Header.Set("Content-Type", "application/json")
+	completionResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(completionResp, completionReq)
+	if completionResp.Code != http.StatusCreated {
+		t.Fatalf("submit completion status mismatch: got=%d body=%s", completionResp.Code, completionResp.Body.String())
+	}
+	var completionClaim domain.ProjectCompletionClaim
+	if err := json.Unmarshal(completionResp.Body.Bytes(), &completionClaim); err != nil {
+		t.Fatalf("unmarshal completion claim: %v", err)
+	}
+	if completionClaim.Status != domain.CompletionClaimStatusSubmitted {
+		t.Fatalf("completion claim status mismatch: got=%s", completionClaim.Status)
+	}
+
+	duplicateCompletionReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/completion-claims", bytes.NewBufferString(`{"summary":"Duplicate handoff"}`))
+	duplicateCompletionReq.Header.Set("Content-Type", "application/json")
+	duplicateCompletionResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(duplicateCompletionResp, duplicateCompletionReq)
+	if duplicateCompletionResp.Code != http.StatusConflict {
+		t.Fatalf("duplicate completion claim accepted: got=%d body=%s", duplicateCompletionResp.Code, duplicateCompletionResp.Body.String())
+	}
+	pendingDashboardReq := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/"+homeownerID+"/dashboard", nil)
+	pendingDashboardResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(pendingDashboardResp, pendingDashboardReq)
+	var pendingDashboard domain.HomeownerDashboard
+	if err := json.Unmarshal(pendingDashboardResp.Body.Bytes(), &pendingDashboard); err != nil {
+		t.Fatalf("unmarshal pending completion dashboard: %v", err)
+	}
+	if pendingDashboard.Summary.PendingApprovalCount != 1 || pendingDashboard.Summary.ActiveProjectCount != 1 {
+		t.Fatalf("pending completion dashboard mismatch: %+v", pendingDashboard.Summary)
+	}
+
+	rejectCompletionReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/projects/"+project.ID+"/completion-claims/"+completionClaim.ID+"/reject", bytes.NewBufferString(`{"note":"The deadbolt still catches when the door is warm."}`))
+	rejectCompletionReq.Header.Set("Content-Type", "application/json")
+	rejectCompletionResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(rejectCompletionResp, rejectCompletionReq)
+	if rejectCompletionResp.Code != http.StatusOK {
+		t.Fatalf("reject completion status mismatch: got=%d body=%s", rejectCompletionResp.Code, rejectCompletionResp.Body.String())
+	}
+
+	secondCompletionReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/completion-claims", bytes.NewBufferString(`{
+		"summary":"Realigned the deadbolt under load and verified ten clean lock cycles."
+	}`))
+	secondCompletionReq.Header.Set("Content-Type", "application/json")
+	secondCompletionResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(secondCompletionResp, secondCompletionReq)
+	if secondCompletionResp.Code != http.StatusCreated {
+		t.Fatalf("resubmit completion status mismatch: got=%d body=%s", secondCompletionResp.Code, secondCompletionResp.Body.String())
+	}
+	var secondCompletionClaim domain.ProjectCompletionClaim
+	if err := json.Unmarshal(secondCompletionResp.Body.Bytes(), &secondCompletionClaim); err != nil {
+		t.Fatalf("unmarshal second completion claim: %v", err)
+	}
+
+	pngData := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 'I', 'H', 'D', 'R'}
+	var completionUploadBody bytes.Buffer
+	completionWriter := multipart.NewWriter(&completionUploadBody)
+	completionPart, err := completionWriter.CreateFormFile("file", "finished-door.png")
+	if err != nil {
+		t.Fatalf("create completion evidence part: %v", err)
+	}
+	if _, err := completionPart.Write(pngData); err != nil {
+		t.Fatalf("write completion evidence: %v", err)
+	}
+	if err := completionWriter.Close(); err != nil {
+		t.Fatalf("close completion evidence writer: %v", err)
+	}
+	completionUploadPath := "/api/v1/contractors/" + contractorID + "/projects/" + project.ID + "/completion-claims/" + secondCompletionClaim.ID + "/attachments"
+	completionUploadReq := httptest.NewRequest(http.MethodPost, completionUploadPath, &completionUploadBody)
+	completionUploadReq.Header.Set("Content-Type", completionWriter.FormDataContentType())
+	completionUploadResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(completionUploadResp, completionUploadReq)
+	if completionUploadResp.Code != http.StatusCreated {
+		t.Fatalf("upload completion evidence status mismatch: got=%d body=%s", completionUploadResp.Code, completionUploadResp.Body.String())
+	}
+	var completionAttachment domain.Attachment
+	if err := json.Unmarshal(completionUploadResp.Body.Bytes(), &completionAttachment); err != nil {
+		t.Fatalf("unmarshal completion evidence: %v", err)
+	}
+	if completionAttachment.ID == "" || completionAttachment.CompletionClaimID != secondCompletionClaim.ID || completionAttachment.ContentType != "image/png" {
+		t.Fatalf("completion evidence mismatch: %+v", completionAttachment)
+	}
+	completionDownloadPath := "/api/v1/homeowners/" + homeownerID + "/projects/" + project.ID + "/completion-claims/" + secondCompletionClaim.ID + "/attachments/" + completionAttachment.ID
+	completionDownloadReq := httptest.NewRequest(http.MethodGet, completionDownloadPath, nil)
+	completionDownloadResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(completionDownloadResp, completionDownloadReq)
+	if completionDownloadResp.Code != http.StatusOK || !bytes.Equal(completionDownloadResp.Body.Bytes(), pngData) {
+		t.Fatalf("download completion evidence mismatch: got=%d body=%q", completionDownloadResp.Code, completionDownloadResp.Body.Bytes())
+	}
+
+	acceptCompletionReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/projects/"+project.ID+"/completion-claims/"+secondCompletionClaim.ID+"/accept", bytes.NewBufferString(`{"note":"Checked and accepted."}`))
+	acceptCompletionReq.Header.Set("Content-Type", "application/json")
+	acceptCompletionResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(acceptCompletionResp, acceptCompletionReq)
+	if acceptCompletionResp.Code != http.StatusOK {
+		t.Fatalf("accept completion status mismatch: got=%d body=%s", acceptCompletionResp.Code, acceptCompletionResp.Body.String())
+	}
+
+	warrantyReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/warranties", bytes.NewBufferString(`{
+		"title":"One-year labor warranty",
+		"terms":"Covers the lock installation and alignment labor for one year."
+	}`))
+	warrantyReq.Header.Set("Content-Type", "application/json")
+	warrantyResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(warrantyResp, warrantyReq)
+	if warrantyResp.Code != http.StatusCreated {
+		t.Fatalf("create warranty status mismatch: got=%d body=%s", warrantyResp.Code, warrantyResp.Body.String())
+	}
+	var warranty domain.ProjectWarranty
+	if err := json.Unmarshal(warrantyResp.Body.Bytes(), &warranty); err != nil {
+		t.Fatalf("unmarshal warranty: %v", err)
+	}
+	if warranty.ProjectID != project.ID || warranty.Title != "One-year labor warranty" || warranty.StartsAt.IsZero() {
+		t.Fatalf("warranty mismatch: %+v", warranty)
+	}
+
+	finalDetailReq := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/"+homeownerID+"/projects/"+project.ID, nil)
+	finalDetailResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(finalDetailResp, finalDetailReq)
+	if finalDetailResp.Code != http.StatusOK {
+		t.Fatalf("final detail status mismatch: got=%d body=%s", finalDetailResp.Code, finalDetailResp.Body.String())
+	}
+	if err := json.Unmarshal(finalDetailResp.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("unmarshal final detail: %v", err)
+	}
+	if detail.Item.Project.Status != domain.ProjectStatusCompleted || len(detail.CompletionClaims) != 2 {
+		t.Fatalf("completion flow project mismatch: status=%s claims=%+v", detail.Item.Project.Status, detail.CompletionClaims)
+	}
+	if detail.CompletionClaims[0].Status != domain.CompletionClaimStatusAccepted || detail.CompletionClaims[1].Status != domain.CompletionClaimStatusRejected {
+		t.Fatalf("completion history mismatch: %+v", detail.CompletionClaims)
+	}
+	if len(detail.CompletionClaims[0].Attachments) != 1 || detail.CompletionClaims[0].Attachments[0].ID != completionAttachment.ID {
+		t.Fatalf("completion evidence missing from project detail: %+v", detail.CompletionClaims[0].Attachments)
+	}
+	if len(detail.WorkUpdates) != 3 || detail.WorkUpdates[0].Kind != domain.ProjectWorkUpdateResumed {
+		t.Fatalf("project work updates mismatch: %+v", detail.WorkUpdates)
+	}
+	if len(detail.ChangeOrders) != 1 || detail.ChangeOrders[0].Status != domain.ChangeOrderStatusApproved || detail.ChangeOrders[0].TotalDeltaCents != 16000 {
+		t.Fatalf("project change orders mismatch: %+v", detail.ChangeOrders)
+	}
+	if len(detail.Warranties) != 1 || detail.Warranties[0].ID != warranty.ID {
+		t.Fatalf("project warranties mismatch: %+v", detail.Warranties)
+	}
+	completionEvents := 0
+	workUpdateEvents := 0
+	changeOrderEvents := 0
+	warrantyEvents := 0
+	for _, event := range detail.Timeline {
+		if strings.HasPrefix(event.EventType, "completion_") {
+			completionEvents++
+		}
+		if event.EventType == "work_progress" || event.EventType == "work_blocked" || event.EventType == "work_resumed" {
+			workUpdateEvents++
+		}
+		if strings.HasPrefix(event.EventType, "change_order_") {
+			changeOrderEvents++
+		}
+		if event.EventType == "warranty_issued" {
+			warrantyEvents++
+		}
+	}
+	if completionEvents != 4 {
+		t.Fatalf("completion timeline mismatch: got=%d timeline=%+v", completionEvents, detail.Timeline)
+	}
+	if changeOrderEvents != 2 {
+		t.Fatalf("change-order timeline mismatch: got=%d timeline=%+v", changeOrderEvents, detail.Timeline)
+	}
+	if workUpdateEvents != 3 {
+		t.Fatalf("work update timeline mismatch: got=%d timeline=%+v", workUpdateEvents, detail.Timeline)
+	}
+	if warrantyEvents != 1 {
+		t.Fatalf("warranty timeline mismatch: got=%d timeline=%+v", warrantyEvents, detail.Timeline)
+	}
+
+	homeownerDashboardReq := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/"+homeownerID+"/dashboard", nil)
+	homeownerDashboardResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(homeownerDashboardResp, homeownerDashboardReq)
+	var homeownerDashboard domain.HomeownerDashboard
+	if err := json.Unmarshal(homeownerDashboardResp.Body.Bytes(), &homeownerDashboard); err != nil {
+		t.Fatalf("unmarshal completed homeowner dashboard: %v", err)
+	}
+	if homeownerDashboard.Summary.ActiveProjectCount != 0 || homeownerDashboard.Summary.CompletedProjectCount != 1 || len(homeownerDashboard.ProjectHistory) != 1 {
+		t.Fatalf("completed homeowner dashboard mismatch: %+v", homeownerDashboard)
+	}
+
+	contractorDashboardReq := httptest.NewRequest(http.MethodGet, "/api/v1/contractors/"+contractorID+"/dashboard", nil)
+	contractorDashboardResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(contractorDashboardResp, contractorDashboardReq)
+	var contractorDashboard domain.ContractorDashboard
+	if err := json.Unmarshal(contractorDashboardResp.Body.Bytes(), &contractorDashboard); err != nil {
+		t.Fatalf("unmarshal completed contractor dashboard: %v", err)
+	}
+	if contractorDashboard.Summary.ActiveProjectCount != 0 || contractorDashboard.Summary.CompletedProjectCount != 1 || len(contractorDashboard.ProjectHistory) != 1 {
+		t.Fatalf("completed contractor dashboard mismatch: %+v", contractorDashboard)
+	}
+
+	replayAcceptanceReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/projects/"+project.ID+"/completion-claims/"+secondCompletionClaim.ID+"/accept", bytes.NewBufferString(`{}`))
+	replayAcceptanceReq.Header.Set("Content-Type", "application/json")
+	replayAcceptanceResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(replayAcceptanceResp, replayAcceptanceReq)
+	if replayAcceptanceResp.Code != http.StatusConflict {
+		t.Fatalf("completion decision replay accepted: got=%d body=%s", replayAcceptanceResp.Code, replayAcceptanceResp.Body.String())
+	}
+
+	var lateUploadBody bytes.Buffer
+	lateWriter := multipart.NewWriter(&lateUploadBody)
+	latePart, err := lateWriter.CreateFormFile("file", "late-photo.png")
+	if err != nil {
+		t.Fatalf("create late completion evidence part: %v", err)
+	}
+	if _, err := latePart.Write(pngData); err != nil {
+		t.Fatalf("write late completion evidence: %v", err)
+	}
+	if err := lateWriter.Close(); err != nil {
+		t.Fatalf("close late completion evidence writer: %v", err)
+	}
+	lateUploadReq := httptest.NewRequest(http.MethodPost, completionUploadPath, &lateUploadBody)
+	lateUploadReq.Header.Set("Content-Type", lateWriter.FormDataContentType())
+	lateUploadResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(lateUploadResp, lateUploadReq)
+	if lateUploadResp.Code != http.StatusConflict {
+		t.Fatalf("completion evidence changed after acceptance: got=%d body=%s", lateUploadResp.Code, lateUploadResp.Body.String())
 	}
 }
 
@@ -802,15 +1629,9 @@ func TestProjectMessageRoutesRespectVisibility(t *testing.T) {
 		t.Fatalf("unmarshal organization: %v", err)
 	}
 
-	projectReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/organizations/"+organization.ID+"/projects", bytes.NewBufferString(`{"work_request_id":"`+workRequest.ID+`"}`))
-	projectReq.Header.Set("Content-Type", "application/json")
-	projectResp := httptest.NewRecorder()
-	server.Handler.ServeHTTP(projectResp, projectReq)
-
-	var project domain.Project
-	if err := json.Unmarshal(projectResp.Body.Bytes(), &project); err != nil {
-		t.Fatalf("unmarshal project: %v", err)
-	}
+	publishWorkRequestForTest(t, server, homeownerID, workRequest.ID)
+	interest := expressOpportunityInterestForTest(t, server, contractorID, organization.ID, workRequest.ID)
+	project := awardOpportunityForTest(t, server, homeownerID, workRequest.ID, interest.ID)
 
 	contractorMessageReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/projects/"+project.ID+"/messages", bytes.NewBufferString(`{
 		"body":"I can take a look tomorrow after 2 PM.",
@@ -986,8 +1807,8 @@ func TestWorkRequestAttachmentUploadAndDownload(t *testing.T) {
 	availableDownloadReq := httptest.NewRequest(http.MethodGet, contractorPath, nil)
 	availableDownloadResp := httptest.NewRecorder()
 	server.Handler.ServeHTTP(availableDownloadResp, availableDownloadReq)
-	if availableDownloadResp.Code != http.StatusOK {
-		t.Fatalf("available contractor attachment status mismatch: got=%d body=%s", availableDownloadResp.Code, availableDownloadResp.Body.String())
+	if availableDownloadResp.Code != http.StatusNotFound {
+		t.Fatalf("unassigned contractor attachment leaked: got=%d body=%s", availableDownloadResp.Code, availableDownloadResp.Body.String())
 	}
 
 	contractorDashboardReq := httptest.NewRequest(http.MethodGet, "/api/v1/contractors/"+contractorID+"/dashboard", nil)
@@ -1000,8 +1821,8 @@ func TestWorkRequestAttachmentUploadAndDownload(t *testing.T) {
 	if err := json.Unmarshal(contractorDashboardResp.Body.Bytes(), &contractorDashboard); err != nil {
 		t.Fatalf("unmarshal contractor dashboard: %v", err)
 	}
-	if len(contractorDashboard.AvailableRequests) != 1 || len(contractorDashboard.AvailableRequests[0].WorkRequest.Attachments) != 1 {
-		t.Fatalf("contractor inbox attachment mismatch: %+v", contractorDashboard.AvailableRequests)
+	if len(contractorDashboard.AvailableRequests) != 0 {
+		t.Fatalf("private request leaked into contractor inbox: %+v", contractorDashboard.AvailableRequests)
 	}
 
 	orgReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/organizations", bytes.NewBufferString(`{"name":"Attachment Repair Co"}`))
@@ -1015,17 +1836,17 @@ func TestWorkRequestAttachmentUploadAndDownload(t *testing.T) {
 	if err := json.Unmarshal(orgResp.Body.Bytes(), &organization); err != nil {
 		t.Fatalf("unmarshal attachment contractor organization: %v", err)
 	}
-	projectReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/"+contractorID+"/organizations/"+organization.ID+"/projects", bytes.NewBufferString(`{"work_request_id":"`+workRequest.ID+`"}`))
-	projectReq.Header.Set("Content-Type", "application/json")
-	projectResp := httptest.NewRecorder()
-	server.Handler.ServeHTTP(projectResp, projectReq)
-	if projectResp.Code != http.StatusCreated {
-		t.Fatalf("create attachment project status mismatch: got=%d body=%s", projectResp.Code, projectResp.Body.String())
+	publishWorkRequestForTest(t, server, homeownerID, workRequest.ID)
+	contractorDashboardResp = httptest.NewRecorder()
+	server.Handler.ServeHTTP(contractorDashboardResp, contractorDashboardReq)
+	if err := json.Unmarshal(contractorDashboardResp.Body.Bytes(), &contractorDashboard); err != nil {
+		t.Fatalf("unmarshal published contractor dashboard: %v", err)
 	}
-	var project domain.Project
-	if err := json.Unmarshal(projectResp.Body.Bytes(), &project); err != nil {
-		t.Fatalf("unmarshal attachment project: %v", err)
+	if len(contractorDashboard.AvailableRequests) != 1 || len(contractorDashboard.AvailableRequests[0].WorkRequest.Attachments) != 0 {
+		t.Fatalf("marketplace opportunity should not expose attachments: %+v", contractorDashboard.AvailableRequests)
 	}
+	interest := expressOpportunityInterestForTest(t, server, contractorID, organization.ID, workRequest.ID)
+	project := awardOpportunityForTest(t, server, homeownerID, workRequest.ID, interest.ID)
 
 	assignedDownloadReq := httptest.NewRequest(http.MethodGet, contractorPath, nil)
 	assignedDownloadResp := httptest.NewRecorder()
@@ -1146,6 +1967,19 @@ func TestGuestInviteEstimateFlow(t *testing.T) {
 	if token == "" || token == invitePayload.ShareURL {
 		t.Fatalf("unexpected share URL: %q", invitePayload.ShareURL)
 	}
+	competingInviteReq := httptest.NewRequest(http.MethodPost, invitePath, nil)
+	competingInviteResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(competingInviteResp, competingInviteReq)
+	if competingInviteResp.Code != http.StatusCreated {
+		t.Fatalf("create competing invite: got=%d body=%s", competingInviteResp.Code, competingInviteResp.Body.String())
+	}
+	var competingInvitePayload struct {
+		ShareURL string `json:"share_url"`
+	}
+	if err := json.Unmarshal(competingInviteResp.Body.Bytes(), &competingInvitePayload); err != nil {
+		t.Fatalf("unmarshal competing invite: %v", err)
+	}
+	competingToken := strings.TrimPrefix(competingInvitePayload.ShareURL, "http://localhost:3000/invite/")
 
 	publicReq := httptest.NewRequest(http.MethodGet, "/api/v1/invites/"+token, nil)
 	publicResp := httptest.NewRecorder()
@@ -1195,6 +2029,13 @@ func TestGuestInviteEstimateFlow(t *testing.T) {
 	if estimate.TotalAmountCents != 30500 || len(estimate.LineItems) != 2 {
 		t.Fatalf("guest estimate total mismatch: %+v", estimate)
 	}
+	prematureMessageReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/messages", bytes.NewBufferString(`{"body":"Can we discuss access?"}`))
+	prematureMessageReq.Header.Set("Content-Type", "application/json")
+	prematureMessageResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(prematureMessageResp, prematureMessageReq)
+	if prematureMessageResp.Code != http.StatusConflict {
+		t.Fatalf("guest message was accepted before project award: got=%d body=%s", prematureMessageResp.Code, prematureMessageResp.Body.String())
+	}
 
 	duplicateReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/estimates", bytes.NewBufferString(estimateBody))
 	duplicateReq.Header.Set("Content-Type", "application/json")
@@ -1211,6 +2052,380 @@ func TestGuestInviteEstimateFlow(t *testing.T) {
 		t.Fatalf("list guest estimates: got=%d body=%s", listResp.Code, listResp.Body.String())
 	}
 
+	approvePath := "/api/v1/homeowners/" + homeownerID + "/work-requests/" + workRequest.ID + "/guest-estimates/" + estimate.ID + "/approve"
+	approveReq := httptest.NewRequest(http.MethodPost, approvePath, bytes.NewBufferString(`{"note":"Scope and timing approved."}`))
+	approveReq.Header.Set("Content-Type", "application/json")
+	approveResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(approveResp, approveReq)
+	if approveResp.Code != http.StatusOK {
+		t.Fatalf("approve guest estimate: got=%d body=%s", approveResp.Code, approveResp.Body.String())
+	}
+	var decision domain.GuestEstimateDecision
+	if err := json.Unmarshal(approveResp.Body.Bytes(), &decision); err != nil {
+		t.Fatalf("unmarshal guest estimate decision: %v", err)
+	}
+	if decision.Estimate.Status != domain.GuestEstimateStatusApproved || decision.Project == nil || decision.Project.ContractorOrgID == "" {
+		t.Fatalf("approved guest estimate mismatch: %+v", decision)
+	}
+
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/v1/invites/"+token, nil)
+	statusResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(statusResp, statusReq)
+	if statusResp.Code != http.StatusOK || !strings.Contains(statusResp.Body.String(), `"status":"approved"`) || !strings.Contains(statusResp.Body.String(), decision.Project.ID) {
+		t.Fatalf("guest decision status mismatch: got=%d body=%s", statusResp.Code, statusResp.Body.String())
+	}
+	if !strings.Contains(statusResp.Body.String(), "48 Private Way") {
+		t.Fatalf("selected guest did not receive awarded work site: %s", statusResp.Body.String())
+	}
+	homeownerMessageReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/projects/"+decision.Project.ID+"/messages", bytes.NewBufferString(`{"body":"Please use the side entrance when you arrive."}`))
+	homeownerMessageReq.Header.Set("Content-Type", "application/json")
+	homeownerMessageResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(homeownerMessageResp, homeownerMessageReq)
+	if homeownerMessageResp.Code != http.StatusCreated {
+		t.Fatalf("create homeowner message for guest: got=%d body=%s", homeownerMessageResp.Code, homeownerMessageResp.Body.String())
+	}
+	guestMessageReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/messages", bytes.NewBufferString(`{"body":"Understood. I will text when I am on the way."}`))
+	guestMessageReq.Header.Set("Content-Type", "application/json")
+	guestMessageResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(guestMessageResp, guestMessageReq)
+	if guestMessageResp.Code != http.StatusCreated || !strings.Contains(guestMessageResp.Body.String(), "Lee Tile Works") {
+		t.Fatalf("create guest project message: got=%d body=%s", guestMessageResp.Code, guestMessageResp.Body.String())
+	}
+	if strings.Contains(guestMessageResp.Body.String(), "project_id") || strings.Contains(guestMessageResp.Body.String(), "author_user_id") {
+		t.Fatalf("guest message response leaked internal identifiers: %s", guestMessageResp.Body.String())
+	}
+	messageStatusReq := httptest.NewRequest(http.MethodGet, "/api/v1/invites/"+token, nil)
+	messageStatusResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(messageStatusResp, messageStatusReq)
+	if messageStatusResp.Code != http.StatusOK || !strings.Contains(messageStatusResp.Body.String(), "Please use the side entrance") || !strings.Contains(messageStatusResp.Body.String(), "I will text when I am on the way") {
+		t.Fatalf("guest project messages missing from invite: got=%d body=%s", messageStatusResp.Code, messageStatusResp.Body.String())
+	}
+	if strings.Contains(messageStatusResp.Body.String(), "author_user_id") {
+		t.Fatalf("guest message history leaked user identifiers: %s", messageStatusResp.Body.String())
+	}
+	guestAppointmentReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/appointments", bytes.NewBufferString(`{
+		"title":"Tile repair visit","notes":"Bringing matching grout.",
+		"starts_at":"2026-08-04T16:00:00Z","ends_at":"2026-08-04T18:00:00Z"
+	}`))
+	guestAppointmentReq.Header.Set("Content-Type", "application/json")
+	guestAppointmentResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(guestAppointmentResp, guestAppointmentReq)
+	if guestAppointmentResp.Code != http.StatusCreated {
+		t.Fatalf("guest appointment proposal: got=%d body=%s", guestAppointmentResp.Code, guestAppointmentResp.Body.String())
+	}
+	var guestAppointment domain.Appointment
+	if err := json.Unmarshal(guestAppointmentResp.Body.Bytes(), &guestAppointment); err != nil {
+		t.Fatalf("unmarshal guest appointment: %v", err)
+	}
+	if guestAppointment.Status != domain.AppointmentStatusProposed || guestAppointment.ProjectID != decision.Project.ID {
+		t.Fatalf("guest appointment mismatch: %+v", guestAppointment)
+	}
+	duplicateAppointmentReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/appointments", bytes.NewBufferString(`{
+		"title":"Second visit","starts_at":"2026-08-05T16:00:00Z","ends_at":"2026-08-05T18:00:00Z"
+	}`))
+	duplicateAppointmentReq.Header.Set("Content-Type", "application/json")
+	duplicateAppointmentResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(duplicateAppointmentResp, duplicateAppointmentReq)
+	if duplicateAppointmentResp.Code != http.StatusConflict {
+		t.Fatalf("duplicate guest appointment was accepted: got=%d body=%s", duplicateAppointmentResp.Code, duplicateAppointmentResp.Body.String())
+	}
+	confirmGuestAppointmentReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/projects/"+decision.Project.ID+"/appointments/"+guestAppointment.ID+"/approve", bytes.NewBufferString(`{"note":"Side gate will be open."}`))
+	confirmGuestAppointmentReq.Header.Set("Content-Type", "application/json")
+	confirmGuestAppointmentResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(confirmGuestAppointmentResp, confirmGuestAppointmentReq)
+	if confirmGuestAppointmentResp.Code != http.StatusOK {
+		t.Fatalf("confirm guest appointment: got=%d body=%s", confirmGuestAppointmentResp.Code, confirmGuestAppointmentResp.Body.String())
+	}
+	confirmedStatusReq := httptest.NewRequest(http.MethodGet, "/api/v1/invites/"+token, nil)
+	confirmedStatusResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(confirmedStatusResp, confirmedStatusReq)
+	if confirmedStatusResp.Code != http.StatusOK || !strings.Contains(confirmedStatusResp.Body.String(), `"status":"scheduled"`) || !strings.Contains(confirmedStatusResp.Body.String(), "Side gate will be open.") {
+		t.Fatalf("guest appointment status mismatch: got=%d body=%s", confirmedStatusResp.Code, confirmedStatusResp.Body.String())
+	}
+	var approvedTask struct {
+		Invite struct {
+			ExpiresAt time.Time `json:"expires_at"`
+		} `json:"invite"`
+	}
+	if err := json.Unmarshal(confirmedStatusResp.Body.Bytes(), &approvedTask); err != nil {
+		t.Fatalf("unmarshal approved guest task: %v", err)
+	}
+	if !approvedTask.Invite.ExpiresAt.After(invitePayload.Invite.ExpiresAt.Add(80 * 24 * time.Hour)) {
+		t.Fatalf("selected contractor project link was not extended: original=%s extended=%s", invitePayload.Invite.ExpiresAt, approvedTask.Invite.ExpiresAt)
+	}
+	cancelGuestAppointmentReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/appointments/"+guestAppointment.ID+"/cancel", bytes.NewBufferString(`{"note":"Matching grout delivery was delayed."}`))
+	cancelGuestAppointmentReq.Header.Set("Content-Type", "application/json")
+	cancelGuestAppointmentResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(cancelGuestAppointmentResp, cancelGuestAppointmentReq)
+	if cancelGuestAppointmentResp.Code != http.StatusOK {
+		t.Fatalf("cancel guest appointment: got=%d body=%s", cancelGuestAppointmentResp.Code, cancelGuestAppointmentResp.Body.String())
+	}
+	var cancelledGuestAppointment domain.Appointment
+	if err := json.Unmarshal(cancelGuestAppointmentResp.Body.Bytes(), &cancelledGuestAppointment); err != nil {
+		t.Fatalf("unmarshal cancelled guest appointment: %v", err)
+	}
+	if cancelledGuestAppointment.Status != domain.AppointmentStatusCancelled || cancelledGuestAppointment.CancellationNote != "Matching grout delivery was delayed." || cancelledGuestAppointment.CancelledAt == nil {
+		t.Fatalf("cancelled guest appointment mismatch: %+v", cancelledGuestAppointment)
+	}
+	repeatGuestCancellationReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/appointments/"+guestAppointment.ID+"/cancel", bytes.NewBufferString(`{}`))
+	repeatGuestCancellationReq.Header.Set("Content-Type", "application/json")
+	repeatGuestCancellationResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(repeatGuestCancellationResp, repeatGuestCancellationReq)
+	if repeatGuestCancellationResp.Code != http.StatusConflict {
+		t.Fatalf("repeat guest cancellation was accepted: got=%d body=%s", repeatGuestCancellationResp.Code, repeatGuestCancellationResp.Body.String())
+	}
+	cancelledStatusReq := httptest.NewRequest(http.MethodGet, "/api/v1/invites/"+token, nil)
+	cancelledStatusResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(cancelledStatusResp, cancelledStatusReq)
+	if cancelledStatusResp.Code != http.StatusOK {
+		t.Fatalf("get cancelled guest appointment status: got=%d body=%s", cancelledStatusResp.Code, cancelledStatusResp.Body.String())
+	}
+	var cancelledTask struct {
+		Project      domain.Project       `json:"project"`
+		Appointments []domain.Appointment `json:"appointments"`
+	}
+	if err := json.Unmarshal(cancelledStatusResp.Body.Bytes(), &cancelledTask); err != nil {
+		t.Fatalf("unmarshal cancelled guest task: %v", err)
+	}
+	if cancelledTask.Project.Status != domain.ProjectStatusApproved || len(cancelledTask.Appointments) != 1 || cancelledTask.Appointments[0].Status != domain.AppointmentStatusCancelled {
+		t.Fatalf("cancelled guest task mismatch: %+v", cancelledTask)
+	}
+	replacementGuestAppointmentReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/appointments", bytes.NewBufferString(`{
+		"title":"Rescheduled tile repair","notes":"Grout is now in stock.",
+		"starts_at":"2030-08-06T16:00:00Z","ends_at":"2030-08-06T18:00:00Z"
+	}`))
+	replacementGuestAppointmentReq.Header.Set("Content-Type", "application/json")
+	replacementGuestAppointmentResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(replacementGuestAppointmentResp, replacementGuestAppointmentReq)
+	if replacementGuestAppointmentResp.Code != http.StatusCreated {
+		t.Fatalf("replacement guest appointment proposal: got=%d body=%s", replacementGuestAppointmentResp.Code, replacementGuestAppointmentResp.Body.String())
+	}
+	var replacementGuestAppointment domain.Appointment
+	if err := json.Unmarshal(replacementGuestAppointmentResp.Body.Bytes(), &replacementGuestAppointment); err != nil {
+		t.Fatalf("unmarshal replacement guest appointment: %v", err)
+	}
+	confirmReplacementReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/projects/"+decision.Project.ID+"/appointments/"+replacementGuestAppointment.ID+"/approve", bytes.NewBufferString(`{}`))
+	confirmReplacementReq.Header.Set("Content-Type", "application/json")
+	confirmReplacementResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(confirmReplacementResp, confirmReplacementReq)
+	if confirmReplacementResp.Code != http.StatusOK {
+		t.Fatalf("confirm replacement guest appointment: got=%d body=%s", confirmReplacementResp.Code, confirmReplacementResp.Body.String())
+	}
+	startGuestWorkReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/project/start", nil)
+	startGuestWorkResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(startGuestWorkResp, startGuestWorkReq)
+	if startGuestWorkResp.Code != http.StatusOK || !strings.Contains(startGuestWorkResp.Body.String(), `"status":"in_progress"`) || !strings.Contains(startGuestWorkResp.Body.String(), `"started_at"`) {
+		t.Fatalf("start guest work: got=%d body=%s", startGuestWorkResp.Code, startGuestWorkResp.Body.String())
+	}
+	guestBlockReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/project/work-updates", bytes.NewBufferString(`{"kind":"blocked","summary":"Waiting for the matching grout delivery."}`))
+	guestBlockReq.Header.Set("Content-Type", "application/json")
+	guestBlockResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(guestBlockResp, guestBlockReq)
+	if guestBlockResp.Code != http.StatusCreated || !strings.Contains(guestBlockResp.Body.String(), `"kind":"blocked"`) {
+		t.Fatalf("guest block update: got=%d body=%s", guestBlockResp.Code, guestBlockResp.Body.String())
+	}
+	guestBlockedStatusReq := httptest.NewRequest(http.MethodGet, "/api/v1/invites/"+token, nil)
+	guestBlockedStatusResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(guestBlockedStatusResp, guestBlockedStatusReq)
+	if guestBlockedStatusResp.Code != http.StatusOK || !strings.Contains(guestBlockedStatusResp.Body.String(), `"status":"blocked"`) || !strings.Contains(guestBlockedStatusResp.Body.String(), "matching grout delivery") {
+		t.Fatalf("guest blocked status missing: got=%d body=%s", guestBlockedStatusResp.Code, guestBlockedStatusResp.Body.String())
+	}
+	guestResumeReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/project/work-updates", bytes.NewBufferString(`{"kind":"resumed","summary":"Matching grout arrived and work resumed."}`))
+	guestResumeReq.Header.Set("Content-Type", "application/json")
+	guestResumeResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(guestResumeResp, guestResumeReq)
+	if guestResumeResp.Code != http.StatusCreated || !strings.Contains(guestResumeResp.Body.String(), `"kind":"resumed"`) {
+		t.Fatalf("guest resume update: got=%d body=%s", guestResumeResp.Code, guestResumeResp.Body.String())
+	}
+	guestChangeOrderReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/project/change-orders", bytes.NewBufferString(`{
+		"summary":"Replace damaged backer board",
+		"reason":"Water damage was hidden behind the cracked tile.",
+		"line_items":[{"label":"Backer board and labor","amount_cents":18500}]
+	}`))
+	guestChangeOrderReq.Header.Set("Content-Type", "application/json")
+	guestChangeOrderResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(guestChangeOrderResp, guestChangeOrderReq)
+	if guestChangeOrderResp.Code != http.StatusCreated {
+		t.Fatalf("guest change order: got=%d body=%s", guestChangeOrderResp.Code, guestChangeOrderResp.Body.String())
+	}
+	var guestChangeOrder domain.ChangeOrder
+	if err := json.Unmarshal(guestChangeOrderResp.Body.Bytes(), &guestChangeOrder); err != nil {
+		t.Fatalf("unmarshal guest change order: %v", err)
+	}
+	guestChangeStatusReq := httptest.NewRequest(http.MethodGet, "/api/v1/invites/"+token, nil)
+	guestChangeStatusResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(guestChangeStatusResp, guestChangeStatusReq)
+	if guestChangeStatusResp.Code != http.StatusOK || !strings.Contains(guestChangeStatusResp.Body.String(), "Replace damaged backer board") {
+		t.Fatalf("guest change order status unsafe or missing: got=%d body=%s", guestChangeStatusResp.Code, guestChangeStatusResp.Body.String())
+	}
+	guestPendingChangeCompletionReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/completion-claims", bytes.NewBufferString(`{"summary":"Must wait for change approval."}`))
+	guestPendingChangeCompletionReq.Header.Set("Content-Type", "application/json")
+	guestPendingChangeCompletionResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(guestPendingChangeCompletionResp, guestPendingChangeCompletionReq)
+	if guestPendingChangeCompletionResp.Code != http.StatusConflict {
+		t.Fatalf("guest completion bypassed pending change order: got=%d body=%s", guestPendingChangeCompletionResp.Code, guestPendingChangeCompletionResp.Body.String())
+	}
+	approveGuestChangeReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/projects/"+decision.Project.ID+"/change-orders/"+guestChangeOrder.ID+"/approve", bytes.NewBufferString(`{"note":"Approved after reviewing the photo."}`))
+	approveGuestChangeReq.Header.Set("Content-Type", "application/json")
+	approveGuestChangeResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(approveGuestChangeResp, approveGuestChangeReq)
+	if approveGuestChangeResp.Code != http.StatusOK {
+		t.Fatalf("approve guest change order: got=%d body=%s", approveGuestChangeResp.Code, approveGuestChangeResp.Body.String())
+	}
+	guestCompletionReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/completion-claims", bytes.NewBufferString(`{
+		"summary":"Replaced the cracked tile, matched the grout, tested the repair, and cleaned the work area."
+	}`))
+	guestCompletionReq.Header.Set("Content-Type", "application/json")
+	guestCompletionResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(guestCompletionResp, guestCompletionReq)
+	if guestCompletionResp.Code != http.StatusCreated {
+		t.Fatalf("guest completion submission: got=%d body=%s", guestCompletionResp.Code, guestCompletionResp.Body.String())
+	}
+	var guestCompletion domain.ProjectCompletionClaim
+	if err := json.Unmarshal(guestCompletionResp.Body.Bytes(), &guestCompletion); err != nil {
+		t.Fatalf("unmarshal guest completion submission: %v", err)
+	}
+	if guestCompletion.ProjectID != decision.Project.ID || guestCompletion.Status != domain.CompletionClaimStatusSubmitted {
+		t.Fatalf("guest completion mismatch: %+v", guestCompletion)
+	}
+	guestEvidenceBytes := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 'f', 'i', 'n', 'i', 's', 'h', 'e', 'd'}
+	var guestEvidenceBody bytes.Buffer
+	guestEvidenceWriter := multipart.NewWriter(&guestEvidenceBody)
+	guestEvidencePart, err := guestEvidenceWriter.CreateFormFile("file", "finished-tile.png")
+	if err != nil {
+		t.Fatalf("create guest completion evidence: %v", err)
+	}
+	if _, err := guestEvidencePart.Write(guestEvidenceBytes); err != nil {
+		t.Fatalf("write guest completion evidence: %v", err)
+	}
+	if err := guestEvidenceWriter.Close(); err != nil {
+		t.Fatalf("close guest completion evidence: %v", err)
+	}
+	guestEvidencePath := "/api/v1/invites/" + token + "/completion-claims/" + guestCompletion.ID + "/attachments"
+	guestEvidenceReq := httptest.NewRequest(http.MethodPost, guestEvidencePath, &guestEvidenceBody)
+	guestEvidenceReq.Header.Set("Content-Type", guestEvidenceWriter.FormDataContentType())
+	guestEvidenceResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(guestEvidenceResp, guestEvidenceReq)
+	if guestEvidenceResp.Code != http.StatusCreated {
+		t.Fatalf("upload guest completion evidence: got=%d body=%s", guestEvidenceResp.Code, guestEvidenceResp.Body.String())
+	}
+	var guestEvidence struct {
+		ID          string `json:"id"`
+		ContentPath string `json:"content_path"`
+	}
+	if err := json.Unmarshal(guestEvidenceResp.Body.Bytes(), &guestEvidence); err != nil {
+		t.Fatalf("unmarshal guest completion evidence: %v", err)
+	}
+	if guestEvidence.ID == "" || guestEvidence.ContentPath == "" || strings.Contains(guestEvidenceResp.Body.String(), "storage_key") || strings.Contains(guestEvidenceResp.Body.String(), "uploaded_by_user_id") {
+		t.Fatalf("guest completion evidence payload mismatch: %s", guestEvidenceResp.Body.String())
+	}
+	guestEvidenceDownloadReq := httptest.NewRequest(http.MethodGet, guestEvidence.ContentPath, nil)
+	guestEvidenceDownloadResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(guestEvidenceDownloadResp, guestEvidenceDownloadReq)
+	if guestEvidenceDownloadResp.Code != http.StatusOK || !bytes.Equal(guestEvidenceDownloadResp.Body.Bytes(), guestEvidenceBytes) {
+		t.Fatalf("download guest completion evidence: got=%d body=%x", guestEvidenceDownloadResp.Code, guestEvidenceDownloadResp.Body.Bytes())
+	}
+	duplicateGuestCompletionReq := httptest.NewRequest(http.MethodPost, "/api/v1/invites/"+token+"/completion-claims", bytes.NewBufferString(`{"summary":"Duplicate handoff"}`))
+	duplicateGuestCompletionReq.Header.Set("Content-Type", "application/json")
+	duplicateGuestCompletionResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(duplicateGuestCompletionResp, duplicateGuestCompletionReq)
+	if duplicateGuestCompletionResp.Code != http.StatusConflict {
+		t.Fatalf("duplicate guest completion accepted: got=%d body=%s", duplicateGuestCompletionResp.Code, duplicateGuestCompletionResp.Body.String())
+	}
+	guestCompletionStatusReq := httptest.NewRequest(http.MethodGet, "/api/v1/invites/"+token, nil)
+	guestCompletionStatusResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(guestCompletionStatusResp, guestCompletionStatusReq)
+	if guestCompletionStatusResp.Code != http.StatusOK || !strings.Contains(guestCompletionStatusResp.Body.String(), guestCompletion.ID) || !strings.Contains(guestCompletionStatusResp.Body.String(), `"status":"completion_review"`) || !strings.Contains(guestCompletionStatusResp.Body.String(), `"evidence_count":1`) || !strings.Contains(guestCompletionStatusResp.Body.String(), guestEvidence.ContentPath) {
+		t.Fatalf("guest completion status missing: got=%d body=%s", guestCompletionStatusResp.Code, guestCompletionStatusResp.Body.String())
+	}
+	if strings.Contains(guestCompletionStatusResp.Body.String(), "storage_key") || strings.Contains(guestCompletionStatusResp.Body.String(), "uploaded_by_user_id") {
+		t.Fatalf("guest completion status leaked private attachment fields: %s", guestCompletionStatusResp.Body.String())
+	}
+	rejectGuestCompletionReq := httptest.NewRequest(http.MethodPost, "/api/v1/homeowners/"+homeownerID+"/projects/"+decision.Project.ID+"/completion-claims/"+guestCompletion.ID+"/reject", bytes.NewBufferString(`{"note":"Please reseal the grout edge."}`))
+	rejectGuestCompletionReq.Header.Set("Content-Type", "application/json")
+	rejectGuestCompletionResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(rejectGuestCompletionResp, rejectGuestCompletionReq)
+	if rejectGuestCompletionResp.Code != http.StatusOK {
+		t.Fatalf("reject guest completion: got=%d body=%s", rejectGuestCompletionResp.Code, rejectGuestCompletionResp.Body.String())
+	}
+	var lateGuestEvidenceBody bytes.Buffer
+	lateGuestEvidenceWriter := multipart.NewWriter(&lateGuestEvidenceBody)
+	lateGuestEvidencePart, err := lateGuestEvidenceWriter.CreateFormFile("file", "late-evidence.png")
+	if err != nil {
+		t.Fatalf("create late guest evidence: %v", err)
+	}
+	if _, err := lateGuestEvidencePart.Write(guestEvidenceBytes); err != nil {
+		t.Fatalf("write late guest evidence: %v", err)
+	}
+	if err := lateGuestEvidenceWriter.Close(); err != nil {
+		t.Fatalf("close late guest evidence: %v", err)
+	}
+	lateGuestEvidenceReq := httptest.NewRequest(http.MethodPost, guestEvidencePath, &lateGuestEvidenceBody)
+	lateGuestEvidenceReq.Header.Set("Content-Type", lateGuestEvidenceWriter.FormDataContentType())
+	lateGuestEvidenceResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(lateGuestEvidenceResp, lateGuestEvidenceReq)
+	if lateGuestEvidenceResp.Code != http.StatusConflict {
+		t.Fatalf("late guest completion evidence was accepted: got=%d body=%s", lateGuestEvidenceResp.Code, lateGuestEvidenceResp.Body.String())
+	}
+	rejectedGuestStatusReq := httptest.NewRequest(http.MethodGet, "/api/v1/invites/"+token, nil)
+	rejectedGuestStatusResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(rejectedGuestStatusResp, rejectedGuestStatusReq)
+	if rejectedGuestStatusResp.Code != http.StatusOK || !strings.Contains(rejectedGuestStatusResp.Body.String(), "Please reseal the grout edge.") || !strings.Contains(rejectedGuestStatusResp.Body.String(), `"status":"in_progress"`) {
+		t.Fatalf("guest completion rejection status missing: got=%d body=%s", rejectedGuestStatusResp.Code, rejectedGuestStatusResp.Body.String())
+	}
+	competingStatusReq := httptest.NewRequest(http.MethodGet, "/api/v1/invites/"+competingToken, nil)
+	competingStatusResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(competingStatusResp, competingStatusReq)
+	if competingStatusResp.Code != http.StatusGone {
+		t.Fatalf("competing invite remained open after award: got=%d body=%s", competingStatusResp.Code, competingStatusResp.Body.String())
+	}
+
+	projectReq := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/"+homeownerID+"/projects/"+decision.Project.ID, nil)
+	projectResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(projectResp, projectReq)
+	if projectResp.Code != http.StatusOK {
+		t.Fatalf("get guest-created project: got=%d body=%s", projectResp.Code, projectResp.Body.String())
+	}
+	var projectDetail domain.ProjectDetail
+	if err := json.Unmarshal(projectResp.Body.Bytes(), &projectDetail); err != nil {
+		t.Fatalf("unmarshal guest-created project: %v", err)
+	}
+	if len(projectDetail.Estimates) != 1 || projectDetail.Estimates[0].Status != domain.EstimateStatusApproved || projectDetail.Estimates[0].TotalAmountCents != 30500 {
+		t.Fatalf("guest-created project estimate mismatch: %+v", projectDetail.Estimates)
+	}
+	if len(projectDetail.Messages) != 2 || projectDetail.Messages[1].AuthorLabel != "Lee Tile Works" {
+		t.Fatalf("guest-created project messages mismatch: %+v", projectDetail.Messages)
+	}
+	if len(projectDetail.ChangeOrders) != 1 || projectDetail.ChangeOrders[0].Status != domain.ChangeOrderStatusApproved {
+		t.Fatalf("guest-created project change order mismatch: %+v", projectDetail.ChangeOrders)
+	}
+
+	claimReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/guest-contractor/invites/"+token+"/claim", nil)
+	claimResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(claimResp, claimReq)
+	if claimResp.Code != http.StatusOK {
+		t.Fatalf("claim guest project: got=%d body=%s", claimResp.Code, claimResp.Body.String())
+	}
+	contractorDashboardReq := httptest.NewRequest(http.MethodGet, "/api/v1/contractors/guest-contractor/dashboard", nil)
+	contractorDashboardResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(contractorDashboardResp, contractorDashboardReq)
+	if contractorDashboardResp.Code != http.StatusOK {
+		t.Fatalf("claimed contractor dashboard: got=%d body=%s", contractorDashboardResp.Code, contractorDashboardResp.Body.String())
+	}
+	var contractorDashboard domain.ContractorDashboard
+	if err := json.Unmarshal(contractorDashboardResp.Body.Bytes(), &contractorDashboard); err != nil {
+		t.Fatalf("unmarshal claimed contractor dashboard: %v", err)
+	}
+	if len(contractorDashboard.Organizations) != 1 || len(contractorDashboard.ActiveProjects) != 1 || contractorDashboard.ActiveProjects[0].Project.ID != decision.Project.ID {
+		t.Fatalf("claimed contractor workspace mismatch: %+v", contractorDashboard)
+	}
+	secondClaimReq := httptest.NewRequest(http.MethodPost, "/api/v1/contractors/other-guest-contractor/invites/"+token+"/claim", nil)
+	secondClaimResp := httptest.NewRecorder()
+	server.Handler.ServeHTTP(secondClaimResp, secondClaimReq)
+	if secondClaimResp.Code != http.StatusConflict {
+		t.Fatalf("second contractor claimed guest project: got=%d body=%s", secondClaimResp.Code, secondClaimResp.Body.String())
+	}
+
 	dashboardReq := httptest.NewRequest(http.MethodGet, "/api/v1/homeowners/"+homeownerID+"/dashboard", nil)
 	dashboardResp := httptest.NewRecorder()
 	server.Handler.ServeHTTP(dashboardResp, dashboardReq)
@@ -1218,7 +2433,7 @@ func TestGuestInviteEstimateFlow(t *testing.T) {
 	if err := json.Unmarshal(dashboardResp.Body.Bytes(), &dashboard); err != nil {
 		t.Fatalf("unmarshal invite dashboard: %v", err)
 	}
-	if len(dashboard.WorkRequests) != 1 || dashboard.WorkRequests[0].GuestEstimateCount != 1 || dashboard.WorkRequests[0].Status != domain.WorkRequestStatusQuoted {
+	if len(dashboard.WorkRequests) != 1 || dashboard.WorkRequests[0].GuestEstimateCount != 1 || dashboard.WorkRequests[0].Status != domain.WorkRequestStatusConverted || len(dashboard.ActiveProjects) != 1 {
 		t.Fatalf("invite dashboard state mismatch: %+v", dashboard.WorkRequests)
 	}
 
@@ -1236,5 +2451,8 @@ func TestGuestInviteEstimateFlow(t *testing.T) {
 	}
 	if got := requestLogPath("/api/v1/invites/" + token + "/estimates"); got != "/api/v1/invites/[redacted]" {
 		t.Fatalf("invite log path was not redacted: %q", got)
+	}
+	if got := requestLogPath("/api/v1/contractors/guest-contractor/invites/" + token + "/claim"); got != "/api/v1/invites/[redacted]" {
+		t.Fatalf("claim log path was not redacted: %q", got)
 	}
 }

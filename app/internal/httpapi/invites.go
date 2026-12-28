@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Fuzzyslippers412/Mycasapro/app/internal/domain"
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/notification"
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/store"
 )
@@ -35,6 +36,14 @@ type guestEstimateLineItemRequest struct {
 type createWorkRequestInviteRequest struct {
 	RecipientName  string `json:"recipient_name"`
 	RecipientEmail string `json:"recipient_email"`
+}
+
+type decideGuestEstimateRequest struct {
+	Note string `json:"note"`
+}
+
+type createGuestCompletionClaimRequest struct {
+	Summary string `json:"summary"`
 }
 
 func (s *Server) handleCreateWorkRequestInvite(w http.ResponseWriter, r *http.Request) {
@@ -144,6 +153,51 @@ func (s *Server) handleGetInviteTask(w http.ResponseWriter, r *http.Request) {
 			"content_path": "/api/v1/invites/" + token + "/attachments/" + attachment.ID,
 		})
 	}
+	completionClaims := make([]map[string]any, 0, len(task.CompletionClaims))
+	for _, claim := range task.CompletionClaims {
+		evidence := make([]map[string]any, 0, len(claim.Attachments))
+		for _, attachment := range claim.Attachments {
+			evidence = append(evidence, guestCompletionAttachmentPayload(attachment, token, claim.ID))
+		}
+		completionClaims = append(completionClaims, map[string]any{
+			"id": claim.ID, "summary": claim.Summary, "status": claim.Status,
+			"decision_note": claim.DecisionNote, "created_at": claim.CreatedAt,
+			"updated_at": claim.UpdatedAt, "decided_at": claim.DecidedAt,
+			"evidence_count": len(claim.Attachments), "attachments": evidence,
+		})
+	}
+	messages := make([]map[string]any, 0, len(task.Messages))
+	for _, message := range task.Messages {
+		messages = append(messages, publicInviteMessage(message))
+	}
+	workUpdates := make([]map[string]any, 0, len(task.WorkUpdates))
+	for _, update := range task.WorkUpdates {
+		workUpdates = append(workUpdates, map[string]any{
+			"id": update.ID, "kind": update.Kind, "summary": update.Summary, "created_at": update.CreatedAt,
+		})
+	}
+	changeOrders := make([]map[string]any, 0, len(task.ChangeOrders))
+	for _, changeOrder := range task.ChangeOrders {
+		items := make([]map[string]any, 0, len(changeOrder.LineItems))
+		for _, item := range changeOrder.LineItems {
+			items = append(items, map[string]any{
+				"id": item.ID, "label": item.Label, "amount_cents": item.AmountCents, "position": item.Position,
+			})
+		}
+		changeOrders = append(changeOrders, map[string]any{
+			"id": changeOrder.ID, "summary": changeOrder.Summary, "reason": changeOrder.Reason,
+			"total_delta_cents": changeOrder.TotalDeltaCents, "status": changeOrder.Status,
+			"decision_note": changeOrder.DecisionNote, "line_items": items,
+			"created_at": changeOrder.CreatedAt, "updated_at": changeOrder.UpdatedAt, "decided_at": changeOrder.DecidedAt,
+		})
+	}
+	warranties := make([]map[string]any, 0, len(task.Warranties))
+	for _, warranty := range task.Warranties {
+		warranties = append(warranties, map[string]any{
+			"id": warranty.ID, "title": warranty.Title, "terms": warranty.Terms,
+			"starts_at": warranty.StartsAt, "expires_at": warranty.ExpiresAt, "created_at": warranty.CreatedAt,
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"invite": map[string]any{
 			"id": task.Invite.ID, "expires_at": task.Invite.ExpiresAt, "created_at": task.Invite.CreatedAt,
@@ -153,8 +207,16 @@ func (s *Server) handleGetInviteTask(w http.ResponseWriter, r *http.Request) {
 			"id": task.WorkRequest.ID, "title": task.WorkRequest.Title, "category": task.WorkRequest.Category,
 			"area": task.WorkRequest.Area, "urgency": task.WorkRequest.Urgency,
 			"description": task.WorkRequest.Description, "preferred_timing": task.WorkRequest.PreferredTiming,
-			"attachments": attachments, "created_at": task.WorkRequest.CreatedAt,
+			"attachments": attachments, "status": task.WorkRequest.Status, "created_at": task.WorkRequest.CreatedAt,
 		},
+		"response":          task.Response,
+		"project":           task.Project,
+		"appointments":      task.Appointments,
+		"messages":          messages,
+		"completion_claims": completionClaims,
+		"work_updates":      workUpdates,
+		"change_orders":     changeOrders,
+		"warranties":        warranties,
 	})
 }
 
@@ -200,6 +262,255 @@ func (s *Server) handleCreateGuestEstimate(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusCreated, estimate)
 }
 
+func (s *Server) handleCreateGuestAppointment(w http.ResponseWriter, r *http.Request) {
+	_, tokenHash, ok := inviteTokenPath(w, r)
+	if !ok {
+		return
+	}
+	var req createAppointmentRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_appointment", "send a valid visit title, start time, and end time")
+		return
+	}
+	appointment, err := s.store.CreateGuestAppointment(r.Context(), store.CreateGuestAppointmentInput{
+		TokenHash: tokenHash, Title: req.Title, Notes: req.Notes, StartsAt: req.StartsAt, EndsAt: req.EndsAt, Now: time.Now().UTC(),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_appointment", "visit title, start time, and end time are required")
+		case errors.Is(err, store.ErrAppointmentUnavailable):
+			writeError(w, http.StatusConflict, "appointment_unavailable", "the project is not ready for a new visit proposal")
+		case errors.Is(err, store.ErrInviteNotFound), errors.Is(err, store.ErrInviteExpired), errors.Is(err, store.ErrInviteRevoked):
+			writeInviteStoreError(w, err)
+		default:
+			writeInternalError(w, r, "appointment_create_failed", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, appointment)
+}
+
+func (s *Server) handleCancelGuestAppointment(w http.ResponseWriter, r *http.Request) {
+	_, tokenHash, ok := inviteTokenPath(w, r)
+	if !ok {
+		return
+	}
+	appointmentID, ok := requirePathValue(w, r, "appointmentID")
+	if !ok {
+		return
+	}
+	var req decideAppointmentRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	appointment, err := s.store.CancelGuestAppointment(r.Context(), store.CancelGuestAppointmentInput{
+		TokenHash: tokenHash, AppointmentID: appointmentID, Note: req.Note, Now: time.Now().UTC(),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_appointment_cancellation", "appointment cancellation is invalid")
+		case errors.Is(err, store.ErrAppointmentNotFound):
+			writeError(w, http.StatusNotFound, "appointment_not_found", "appointment not found")
+		case errors.Is(err, store.ErrAppointmentUnavailable):
+			writeError(w, http.StatusConflict, "appointment_unavailable", "this appointment can no longer be cancelled")
+		case errors.Is(err, store.ErrInviteNotFound), errors.Is(err, store.ErrInviteExpired), errors.Is(err, store.ErrInviteRevoked):
+			writeInviteStoreError(w, err)
+		default:
+			writeInternalError(w, r, "appointment_cancellation_failed", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, appointment)
+}
+
+func (s *Server) handleCreateGuestProjectMessage(w http.ResponseWriter, r *http.Request) {
+	_, tokenHash, ok := inviteTokenPath(w, r)
+	if !ok {
+		return
+	}
+	var req createMessageRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	message, err := s.store.CreateGuestProjectMessage(r.Context(), store.CreateGuestProjectMessageInput{
+		TokenHash: tokenHash, Body: req.Body, Now: time.Now().UTC(),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_message", "message body is required and must be 5,000 characters or less")
+		case errors.Is(err, store.ErrProjectNotFound):
+			writeError(w, http.StatusConflict, "project_not_ready", "the homeowner must approve this estimate before project messages are available")
+		case errors.Is(err, store.ErrInviteNotFound), errors.Is(err, store.ErrInviteExpired), errors.Is(err, store.ErrInviteRevoked):
+			writeInviteStoreError(w, err)
+		default:
+			writeInternalError(w, r, "message_create_failed", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, publicInviteMessage(message))
+}
+
+func publicInviteMessage(message domain.ProjectMessage) map[string]any {
+	return map[string]any{
+		"id": message.ID, "author_role": message.AuthorRole, "author_label": message.AuthorLabel,
+		"body": message.Body, "created_at": message.CreatedAt,
+	}
+}
+
+func (s *Server) handleCreateGuestCompletionClaim(w http.ResponseWriter, r *http.Request) {
+	_, tokenHash, ok := inviteTokenPath(w, r)
+	if !ok {
+		return
+	}
+	var req createGuestCompletionClaimRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_completion_claim", "describe the completed work")
+		return
+	}
+	claim, err := s.store.CreateGuestCompletionClaim(r.Context(), store.CreateGuestCompletionClaimInput{
+		TokenHash: tokenHash,
+		Summary:   req.Summary,
+		Now:       time.Now().UTC(),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_completion_claim", "describe the completed work")
+		case errors.Is(err, store.ErrCompletionClaimUnavailable):
+			writeError(w, http.StatusConflict, "completion_claim_unavailable", "the project is not ready for another completion handoff")
+		case errors.Is(err, store.ErrInviteNotFound), errors.Is(err, store.ErrInviteExpired), errors.Is(err, store.ErrInviteRevoked):
+			writeInviteStoreError(w, err)
+		default:
+			writeInternalError(w, r, "completion_claim_create_failed", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, claim)
+}
+
+func (s *Server) handleStartGuestProjectWork(w http.ResponseWriter, r *http.Request) {
+	_, tokenHash, ok := inviteTokenPath(w, r)
+	if !ok {
+		return
+	}
+	project, err := s.store.StartGuestProjectWork(r.Context(), store.StartGuestProjectWorkInput{
+		TokenHash: tokenHash,
+		Now:       time.Now().UTC(),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrInviteNotFound), errors.Is(err, store.ErrInviteExpired), errors.Is(err, store.ErrInviteRevoked):
+			writeInviteStoreError(w, err)
+		case errors.Is(err, store.ErrProjectUnavailable):
+			writeError(w, http.StatusConflict, "project_unavailable", "this project cannot be started from its current status")
+		default:
+			writeInternalError(w, r, "project_start_failed", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, project)
+}
+
+func (s *Server) handleCreateGuestProjectWorkUpdate(w http.ResponseWriter, r *http.Request) {
+	_, tokenHash, ok := inviteTokenPath(w, r)
+	if !ok {
+		return
+	}
+	var req createProjectWorkUpdateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_work_update", "send a valid update type and summary")
+		return
+	}
+	update, err := s.store.CreateGuestProjectWorkUpdate(r.Context(), store.CreateGuestProjectWorkUpdateInput{
+		TokenHash: tokenHash,
+		Kind:      req.Kind,
+		Summary:   req.Summary,
+		Now:       time.Now().UTC(),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_work_update", "choose progress, blocked, or resumed and add a summary")
+		case errors.Is(err, store.ErrProjectUnavailable):
+			writeError(w, http.StatusConflict, "project_unavailable", "this work update is not allowed from the current project status")
+		case errors.Is(err, store.ErrInviteNotFound), errors.Is(err, store.ErrInviteExpired), errors.Is(err, store.ErrInviteRevoked):
+			writeInviteStoreError(w, err)
+		default:
+			writeInternalError(w, r, "project_work_update_failed", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, update)
+}
+
+func (s *Server) handleCreateGuestChangeOrder(w http.ResponseWriter, r *http.Request) {
+	_, tokenHash, ok := inviteTokenPath(w, r)
+	if !ok {
+		return
+	}
+	var req createChangeOrderRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_change_order", "send a summary, reason, and valid added-work line items")
+		return
+	}
+	lineItems := make([]store.ChangeOrderLineItemInput, 0, len(req.LineItems))
+	for _, item := range req.LineItems {
+		lineItems = append(lineItems, store.ChangeOrderLineItemInput{Label: item.Label, AmountCents: item.AmountCents})
+	}
+	changeOrder, err := s.store.CreateGuestChangeOrder(r.Context(), store.CreateGuestChangeOrderInput{
+		TokenHash: tokenHash, Summary: req.Summary, Reason: req.Reason,
+		LineItems: lineItems, Now: time.Now().UTC(),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrInviteNotFound), errors.Is(err, store.ErrInviteExpired), errors.Is(err, store.ErrInviteRevoked):
+			writeInviteStoreError(w, err)
+		case errors.Is(err, store.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_change_order", "summary, reason, and at least one positive added-work line item are required")
+		case errors.Is(err, store.ErrChangeOrderUnavailable), errors.Is(err, store.ErrProjectUnavailable):
+			writeError(w, http.StatusConflict, "change_order_unavailable", "resolve the current change order or move the project into active work before proposing another")
+		default:
+			writeInternalError(w, r, "change_order_create_failed", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, changeOrder)
+}
+
+func (s *Server) handleCreateGuestProjectWarranty(w http.ResponseWriter, r *http.Request) {
+	_, tokenHash, ok := inviteTokenPath(w, r)
+	if !ok {
+		return
+	}
+	var req createProjectWarrantyRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_warranty", "send valid warranty terms and dates")
+		return
+	}
+	warranty, err := s.store.CreateGuestProjectWarranty(r.Context(), store.CreateGuestProjectWarrantyInput{
+		TokenHash: tokenHash, Title: req.Title, Terms: req.Terms,
+		StartsAt: req.StartsAt, ExpiresAt: req.ExpiresAt, Now: time.Now().UTC(),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrInviteNotFound), errors.Is(err, store.ErrInviteExpired), errors.Is(err, store.ErrInviteRevoked):
+			writeInviteStoreError(w, err)
+		default:
+			writeProjectWarrantyError(w, r, err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id": warranty.ID, "title": warranty.Title, "terms": warranty.Terms,
+		"starts_at": warranty.StartsAt, "expires_at": warranty.ExpiresAt, "created_at": warranty.CreatedAt,
+	})
+}
+
 func (s *Server) handleListGuestEstimates(w http.ResponseWriter, r *http.Request) {
 	homeownerID, workRequestID, ok := attachmentPathValues(w, r)
 	if !ok {
@@ -211,6 +522,86 @@ func (s *Server) handleListGuestEstimates(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"estimates": estimates})
+}
+
+func (s *Server) handleApproveGuestEstimate(w http.ResponseWriter, r *http.Request) {
+	s.handleGuestEstimateDecision(w, r, domain.GuestEstimateStatusApproved)
+}
+
+func (s *Server) handleRejectGuestEstimate(w http.ResponseWriter, r *http.Request) {
+	s.handleGuestEstimateDecision(w, r, domain.GuestEstimateStatusRejected)
+}
+
+func (s *Server) handleGuestEstimateDecision(w http.ResponseWriter, r *http.Request, decision domain.GuestEstimateStatus) {
+	homeownerID, workRequestID, ok := attachmentPathValues(w, r)
+	if !ok {
+		return
+	}
+	estimateID, ok := requirePathValue(w, r, "estimateID")
+	if !ok {
+		return
+	}
+	var req decideGuestEstimateRequest
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_decision", "send a valid decision note")
+			return
+		}
+	}
+	result, err := s.store.DecideGuestEstimate(r.Context(), store.DecideGuestEstimateInput{
+		HomeownerUserID: homeownerID,
+		WorkRequestID:   workRequestID,
+		GuestEstimateID: estimateID,
+		Decision:        decision,
+		DecisionNote:    req.Note,
+		Now:             time.Now().UTC(),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_decision", "check the decision details and try again")
+		case errors.Is(err, store.ErrWorkRequestNotFound), errors.Is(err, store.ErrEstimateNotFound):
+			writeError(w, http.StatusNotFound, "estimate_not_found", "estimate not found for this repair request")
+		case errors.Is(err, store.ErrEstimateUnavailable), errors.Is(err, store.ErrWorkRequestUnavailable):
+			writeError(w, http.StatusConflict, "estimate_unavailable", "this estimate has already been decided or the repair has already been awarded")
+		default:
+			writeInternalError(w, r, "estimate_decision_failed", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) handleClaimGuestProject(w http.ResponseWriter, r *http.Request) {
+	contractorID, ok := requirePathValue(w, r, "contractorID")
+	if !ok {
+		return
+	}
+	_, tokenHash, ok := inviteTokenPath(w, r)
+	if !ok {
+		return
+	}
+	claim, err := s.store.ClaimGuestProject(r.Context(), store.ClaimGuestProjectInput{
+		ContractorUserID: contractorID,
+		TokenHash:        tokenHash,
+		Now:              time.Now().UTC(),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrInviteNotFound), errors.Is(err, store.ErrInviteExpired), errors.Is(err, store.ErrInviteRevoked):
+			writeInviteStoreError(w, err)
+		case errors.Is(err, store.ErrEstimateUnavailable), errors.Is(err, store.ErrProjectNotFound):
+			writeError(w, http.StatusConflict, "project_not_ready", "the homeowner must approve this estimate before the project can be added")
+		case errors.Is(err, store.ErrForbidden):
+			writeError(w, http.StatusConflict, "project_already_claimed", "this contractor workspace has already been claimed")
+		case errors.Is(err, store.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_claim", "this project invitation cannot be claimed")
+		default:
+			writeInternalError(w, r, "project_claim_failed", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, claim)
 }
 
 func inviteTokenPath(w http.ResponseWriter, r *http.Request) (string, string, bool) {
@@ -252,7 +643,7 @@ func writeInviteStoreError(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrAttachmentNotFound):
 		writeError(w, http.StatusNotFound, "attachment_not_found", "attachment not found")
 	case errors.Is(err, store.ErrEstimateUnavailable):
-		writeError(w, http.StatusConflict, "estimate_already_submitted", "an estimate from this email has already been submitted")
+		writeError(w, http.StatusConflict, "estimate_already_submitted", "an estimate has already been submitted through this private link")
 	case errors.Is(err, store.ErrInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_invite_request", "check the submitted information and try again")
 	default:

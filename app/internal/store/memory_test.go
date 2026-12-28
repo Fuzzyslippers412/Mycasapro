@@ -10,6 +10,29 @@ import (
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/domain"
 )
 
+func awardWorkRequestForTest(t *testing.T, repo *MemoryStore, homeownerUserID string, contractorUserID string, organizationID string, workRequestID string) domain.Project {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := repo.UpdateWorkRequestVisibility(ctx, UpdateWorkRequestVisibilityInput{
+		HomeownerUserID: homeownerUserID, WorkRequestID: workRequestID, Visibility: domain.WorkRequestVisibilityQualifiedMarketplace,
+	}); err != nil {
+		t.Fatalf("publish work request: %v", err)
+	}
+	interest, err := repo.CreateOpportunityInterest(ctx, CreateOpportunityInterestInput{
+		ContractorUserID: contractorUserID, OrganizationID: organizationID, WorkRequestID: workRequestID,
+	})
+	if err != nil {
+		t.Fatalf("create opportunity interest: %v", err)
+	}
+	project, err := repo.AwardOpportunityInterest(ctx, AwardOpportunityInterestInput{
+		HomeownerUserID: homeownerUserID, WorkRequestID: workRequestID, InterestID: interest.ID,
+	})
+	if err != nil {
+		t.Fatalf("award opportunity: %v", err)
+	}
+	return project
+}
+
 func TestMemoryStoreDashboardSummary(t *testing.T) {
 	repo := NewMemoryStore()
 	ctx := context.Background()
@@ -155,7 +178,7 @@ func TestMemoryStoreLimitsEmailInvitationAbuse(t *testing.T) {
 	}
 }
 
-func TestMemoryStoreContractorCanConvertRequestToProject(t *testing.T) {
+func TestMemoryStoreHomeownerAwardsRequestToContractor(t *testing.T) {
 	repo := NewMemoryStore()
 	ctx := context.Background()
 
@@ -192,14 +215,7 @@ func TestMemoryStoreContractorCanConvertRequestToProject(t *testing.T) {
 		t.Fatalf("create organization: %v", err)
 	}
 
-	project, err := repo.CreateProjectFromRequest(ctx, CreateProjectFromRequestInput{
-		ContractorUserID: "contractor-1",
-		OrganizationID:   org.ID,
-		WorkRequestID:    request.ID,
-	})
-	if err != nil {
-		t.Fatalf("create project from request: %v", err)
-	}
+	project := awardWorkRequestForTest(t, repo, "homeowner-1", "contractor-1", org.ID, request.ID)
 	if project.ContractorOrgID != org.ID {
 		t.Fatalf("contractor org mismatch: got=%s want=%s", project.ContractorOrgID, org.ID)
 	}
@@ -253,14 +269,7 @@ func TestMemoryStoreProjectDetailForHomeowner(t *testing.T) {
 		t.Fatalf("create organization: %v", err)
 	}
 
-	project, err := repo.CreateProjectFromRequest(ctx, CreateProjectFromRequestInput{
-		ContractorUserID: "contractor-9",
-		OrganizationID:   org.ID,
-		WorkRequestID:    request.ID,
-	})
-	if err != nil {
-		t.Fatalf("create project: %v", err)
-	}
+	project := awardWorkRequestForTest(t, repo, "homeowner-9", "contractor-9", org.ID, request.ID)
 
 	detail, err := repo.GetProjectDetailForHomeowner(ctx, "homeowner-9", project.ID)
 	if err != nil {
@@ -314,14 +323,7 @@ func TestMemoryStoreEstimateLifecycle(t *testing.T) {
 		t.Fatalf("create organization: %v", err)
 	}
 
-	project, err := repo.CreateProjectFromRequest(ctx, CreateProjectFromRequestInput{
-		ContractorUserID: "contractor-10",
-		OrganizationID:   org.ID,
-		WorkRequestID:    request.ID,
-	})
-	if err != nil {
-		t.Fatalf("create project: %v", err)
-	}
+	project := awardWorkRequestForTest(t, repo, "homeowner-10", "contractor-10", org.ID, request.ID)
 
 	estimate, err := repo.CreateEstimate(ctx, CreateEstimateInput{
 		ContractorUserID:   "contractor-10",
@@ -374,8 +376,21 @@ func TestMemoryStoreEstimateLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create appointment: %v", err)
 	}
-	if appointment.Status != domain.AppointmentStatusScheduled {
+	if appointment.Status != domain.AppointmentStatusProposed {
 		t.Fatalf("appointment status mismatch: got=%s", appointment.Status)
+	}
+	appointment, err = repo.DecideAppointment(ctx, DecideAppointmentInput{
+		HomeownerUserID: "homeowner-10",
+		ProjectID:       project.ID,
+		AppointmentID:   appointment.ID,
+		Decision:        domain.AppointmentStatusScheduled,
+		DecisionNote:    "Gate will be open.",
+	})
+	if err != nil {
+		t.Fatalf("confirm appointment: %v", err)
+	}
+	if appointment.Status != domain.AppointmentStatusScheduled || appointment.DecidedAt == nil {
+		t.Fatalf("confirmed appointment mismatch: %+v", appointment)
 	}
 
 	invoice, err := repo.CreateInvoice(ctx, CreateInvoiceInput{
@@ -385,12 +400,25 @@ func TestMemoryStoreEstimateLifecycle(t *testing.T) {
 		Notes:            "Due before materials are ordered.",
 		AmountCents:      7500,
 		DueAt:            approved.UpdatedAt.Add(72 * time.Hour),
+		Allocations: []InvoiceAllocationInput{{
+			SourceType: domain.InvoiceScopeEstimate, SourceID: approved.ID, AmountCents: 7500,
+		}},
 	})
 	if err != nil {
 		t.Fatalf("create invoice: %v", err)
 	}
 	if invoice.OutstandingAmountCents != 7500 {
 		t.Fatalf("invoice outstanding mismatch: got=%d", invoice.OutstandingAmountCents)
+	}
+	if len(invoice.Allocations) != 1 || invoice.Allocations[0].SourceID != approved.ID {
+		t.Fatalf("invoice allocation mismatch: %+v", invoice.Allocations)
+	}
+	if _, err := repo.CreateInvoice(ctx, CreateInvoiceInput{
+		ContractorUserID: "contractor-10", ProjectID: project.ID, Summary: "Overbilled scope",
+		AmountCents: 18000, DueAt: approved.UpdatedAt.Add(96 * time.Hour),
+		Allocations: []InvoiceAllocationInput{{SourceType: domain.InvoiceScopeEstimate, SourceID: approved.ID, AmountCents: 18000}},
+	}); err != ErrInvoiceScopeUnavailable {
+		t.Fatalf("expected approved-scope overbilling rejection, got %v", err)
 	}
 
 	homeownerDashboard, err = repo.GetHomeownerDashboard(ctx, "homeowner-10")
@@ -406,6 +434,8 @@ func TestMemoryStoreEstimateLifecycle(t *testing.T) {
 		ProjectID:       project.ID,
 		InvoiceID:       invoice.ID,
 		AmountCents:     2500,
+		Method:          "bank_transfer",
+		Reference:       "BANK-001",
 		Note:            "First installment from homeowner portal.",
 	})
 	if err != nil {
@@ -423,6 +453,8 @@ func TestMemoryStoreEstimateLifecycle(t *testing.T) {
 		ProjectID:       project.ID,
 		InvoiceID:       invoice.ID,
 		AmountCents:     5000,
+		Method:          "check",
+		Reference:       "1042",
 		Note:            "Final deposit payment.",
 	})
 	if err != nil {
@@ -439,7 +471,7 @@ func TestMemoryStoreEstimateLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("project detail: %v", err)
 	}
-	if detail.Item.Project.Status != domain.ProjectStatusApproved {
+	if detail.Item.Project.Status != domain.ProjectStatusScheduled {
 		t.Fatalf("project status mismatch: got=%s", detail.Item.Project.Status)
 	}
 	if len(detail.Estimates) != 1 {
@@ -470,6 +502,30 @@ func TestMemoryStoreEstimateLifecycle(t *testing.T) {
 	}
 	if homeownerDashboard.Summary.OutstandingInvoiceCount != 0 {
 		t.Fatalf("outstanding invoice count mismatch after full payment: got=%d", homeownerDashboard.Summary.OutstandingInvoiceCount)
+	}
+	cancelled, err := repo.CancelAppointment(ctx, CancelAppointmentInput{
+		ActorUserID: "contractor-10", ActorRole: domain.RoleContractor, ProjectID: project.ID,
+		AppointmentID: appointment.ID, Note: "Waiting for replacement hardware.",
+	})
+	if err != nil {
+		t.Fatalf("cancel appointment: %v", err)
+	}
+	if cancelled.Status != domain.AppointmentStatusCancelled || cancelled.CancelledAt == nil {
+		t.Fatalf("cancelled appointment mismatch: %+v", cancelled)
+	}
+	detail, err = repo.GetProjectDetailForHomeowner(ctx, "homeowner-10", project.ID)
+	if err != nil {
+		t.Fatalf("project detail after cancellation: %v", err)
+	}
+	if detail.Item.Project.Status != domain.ProjectStatusApproved {
+		t.Fatalf("project did not return to approved after cancellation: %s", detail.Item.Project.Status)
+	}
+	homeownerDashboard, err = repo.GetHomeownerDashboard(ctx, "homeowner-10")
+	if err != nil {
+		t.Fatalf("dashboard after cancellation: %v", err)
+	}
+	if homeownerDashboard.Summary.ScheduledVisitCount != 0 {
+		t.Fatalf("cancelled visit still counted as scheduled: %d", homeownerDashboard.Summary.ScheduledVisitCount)
 	}
 }
 
@@ -510,14 +566,7 @@ func TestMemoryStoreProjectMessagesRespectVisibility(t *testing.T) {
 		t.Fatalf("create organization: %v", err)
 	}
 
-	project, err := repo.CreateProjectFromRequest(ctx, CreateProjectFromRequestInput{
-		ContractorUserID: "contractor-20",
-		OrganizationID:   org.ID,
-		WorkRequestID:    request.ID,
-	})
-	if err != nil {
-		t.Fatalf("create project: %v", err)
-	}
+	project := awardWorkRequestForTest(t, repo, "homeowner-20", "contractor-20", org.ID, request.ID)
 
 	if _, err := repo.CreateProjectMessage(ctx, CreateProjectMessageInput{
 		AuthorUserID: "contractor-20",

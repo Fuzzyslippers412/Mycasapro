@@ -9,8 +9,8 @@ import (
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/domain"
 )
 
-func buildSyntheticTimeline(item domain.ProjectWorkspaceItem, estimates []domain.Estimate, appointments []domain.Appointment, invoices []domain.Invoice, messages []domain.ProjectMessage) []domain.ProjectTimelineEvent {
-	events := make([]domain.ProjectTimelineEvent, 0, 3+len(estimates)*2+len(appointments)+len(invoices)*2+len(messages))
+func buildSyntheticTimeline(item domain.ProjectWorkspaceItem, estimates []domain.Estimate, appointments []domain.Appointment, invoices []domain.Invoice, messages []domain.ProjectMessage, completionClaims []domain.ProjectCompletionClaim, workUpdates []domain.ProjectWorkUpdate, changeOrders []domain.ChangeOrder, warranties []domain.ProjectWarranty) []domain.ProjectTimelineEvent {
+	events := make([]domain.ProjectTimelineEvent, 0, 3+len(estimates)*2+len(appointments)+len(invoices)*2+len(messages)+len(completionClaims)*2+len(workUpdates)+len(changeOrders)*2+len(warranties))
 
 	if item.WorkRequest != nil {
 		events = append(events, domain.ProjectTimelineEvent{
@@ -66,13 +66,46 @@ func buildSyntheticTimeline(item domain.ProjectWorkspaceItem, estimates []domain
 	}
 
 	for _, appointment := range appointments {
+		proposalTitle := "Visit proposed"
+		proposalType := "appointment_proposed"
+		if appointment.Status == domain.AppointmentStatusScheduled && appointment.DecidedAt == nil {
+			proposalTitle = "Visit scheduled"
+			proposalType = "appointment_scheduled"
+		}
 		events = append(events, domain.ProjectTimelineEvent{
-			ID:          appointment.ID + "-scheduled",
-			EventType:   "appointment_scheduled",
-			Title:       appointment.Title,
+			ID:          appointment.ID + "-proposed",
+			EventType:   proposalType,
+			Title:       proposalTitle,
 			Description: appointmentWindowDescription(appointment),
 			CreatedAt:   appointment.CreatedAt,
 		})
+		if appointment.DecidedAt != nil && appointment.Status == domain.AppointmentStatusScheduled {
+			events = append(events, domain.ProjectTimelineEvent{
+				ID:          appointment.ID + "-confirmed",
+				EventType:   "appointment_confirmed",
+				Title:       "Visit confirmed",
+				Description: defaultAppointmentDecisionDescription(appointment.DecisionNote, appointmentWindowDescription(appointment)),
+				CreatedAt:   *appointment.DecidedAt,
+			})
+		}
+		if appointment.DecidedAt != nil && appointment.Status == domain.AppointmentStatusDeclined {
+			events = append(events, domain.ProjectTimelineEvent{
+				ID:          appointment.ID + "-declined",
+				EventType:   "appointment_declined",
+				Title:       "Visit declined",
+				Description: defaultAppointmentDecisionDescription(appointment.DecisionNote, "The homeowner asked for another time."),
+				CreatedAt:   *appointment.DecidedAt,
+			})
+		}
+		if appointment.CancelledAt != nil && appointment.Status == domain.AppointmentStatusCancelled {
+			events = append(events, domain.ProjectTimelineEvent{
+				ID:          appointment.ID + "-cancelled",
+				EventType:   "appointment_cancelled",
+				Title:       "Visit cancelled",
+				Description: defaultAppointmentDecisionDescription(appointment.CancellationNote, "The visit was cancelled and needs a new time."),
+				CreatedAt:   *appointment.CancelledAt,
+			})
+		}
 	}
 
 	for _, invoice := range invoices {
@@ -115,12 +148,103 @@ func buildSyntheticTimeline(item domain.ProjectWorkspaceItem, estimates []domain
 		})
 	}
 
+	for _, claim := range completionClaims {
+		events = append(events, domain.ProjectTimelineEvent{
+			ID:          claim.ID + "-submitted",
+			EventType:   "completion_submitted",
+			Title:       "Work submitted for review",
+			Description: completionSubmissionDescription(claim),
+			CreatedAt:   claim.CreatedAt,
+		})
+		if claim.DecidedAt == nil {
+			continue
+		}
+		if claim.Status == domain.CompletionClaimStatusAccepted {
+			events = append(events, domain.ProjectTimelineEvent{
+				ID:          claim.ID + "-accepted",
+				EventType:   "completion_accepted",
+				Title:       "Work accepted",
+				Description: defaultCompletionDecisionDescription(claim.DecisionNote, "The homeowner accepted the completed work."),
+				CreatedAt:   *claim.DecidedAt,
+			})
+		}
+		if claim.Status == domain.CompletionClaimStatusRejected {
+			events = append(events, domain.ProjectTimelineEvent{
+				ID:          claim.ID + "-rejected",
+				EventType:   "completion_rejected",
+				Title:       "More work requested",
+				Description: defaultCompletionDecisionDescription(claim.DecisionNote, "The homeowner returned the project for follow-up work."),
+				CreatedAt:   *claim.DecidedAt,
+			})
+		}
+	}
+
+	if item.Project.StartedAt != nil {
+		events = append(events, domain.ProjectTimelineEvent{
+			ID:          item.Project.ID + "-started",
+			EventType:   "work_started",
+			Title:       "Work started",
+			Description: "The contractor marked the approved work as in progress.",
+			CreatedAt:   *item.Project.StartedAt,
+		})
+	}
+
+	for _, update := range workUpdates {
+		title := "Progress update"
+		eventType := "work_progress"
+		if update.Kind == domain.ProjectWorkUpdateBlocked {
+			title = "Work blocked"
+			eventType = "work_blocked"
+		}
+		if update.Kind == domain.ProjectWorkUpdateResumed {
+			title = "Work resumed"
+			eventType = "work_resumed"
+		}
+		events = append(events, domain.ProjectTimelineEvent{
+			ID: update.ID + "-recorded", EventType: eventType, Title: title,
+			Description: update.Summary, CreatedAt: update.CreatedAt,
+		})
+	}
+
+	for _, changeOrder := range changeOrders {
+		events = append(events, domain.ProjectTimelineEvent{
+			ID: changeOrder.ID + "-proposed", EventType: "change_order_proposed", Title: "Change order proposed",
+			Description: changeOrder.Summary + " · " + formatEstimateMoney(changeOrder.TotalDeltaCents), CreatedAt: changeOrder.CreatedAt,
+		})
+		if changeOrder.DecidedAt == nil {
+			continue
+		}
+		if changeOrder.Status == domain.ChangeOrderStatusApproved {
+			events = append(events, domain.ProjectTimelineEvent{
+				ID: changeOrder.ID + "-approved", EventType: "change_order_approved", Title: "Change order approved",
+				Description: defaultChangeOrderDecisionDescription(changeOrder.DecisionNote, "The added scope was approved."), CreatedAt: *changeOrder.DecidedAt,
+			})
+		}
+		if changeOrder.Status == domain.ChangeOrderStatusRejected {
+			events = append(events, domain.ProjectTimelineEvent{
+				ID: changeOrder.ID + "-rejected", EventType: "change_order_rejected", Title: "Change order declined",
+				Description: defaultChangeOrderDecisionDescription(changeOrder.DecisionNote, "The added scope was declined."), CreatedAt: *changeOrder.DecidedAt,
+			})
+		}
+	}
+
+	for _, warranty := range warranties {
+		description := warranty.Terms
+		if warranty.ExpiresAt != nil {
+			description = fmt.Sprintf("%s · Coverage ends %s", warranty.Terms, warranty.ExpiresAt.Local().Format("Jan 2, 2006"))
+		}
+		events = append(events, domain.ProjectTimelineEvent{
+			ID: warranty.ID + "-issued", EventType: "warranty_issued", Title: warranty.Title,
+			Description: description, CreatedAt: warranty.CreatedAt,
+		})
+	}
+
 	events = append(events, domain.ProjectTimelineEvent{
 		ID:          item.Project.ID + "-status",
 		EventType:   "project_status",
 		Title:       "Current status",
 		Description: strings.ReplaceAll(string(item.Project.Status), "_", " "),
-		CreatedAt:   inferProjectStatusTime(item, estimates),
+		CreatedAt:   inferProjectStatusTime(item, estimates, workUpdates),
 	})
 
 	slices.SortFunc(events, func(a, b domain.ProjectTimelineEvent) int {
@@ -133,7 +257,13 @@ func buildSyntheticTimeline(item domain.ProjectWorkspaceItem, estimates []domain
 	return events
 }
 
-func inferProjectStatusTime(item domain.ProjectWorkspaceItem, estimates []domain.Estimate) time.Time {
+func inferProjectStatusTime(item domain.ProjectWorkspaceItem, estimates []domain.Estimate, workUpdates []domain.ProjectWorkUpdate) time.Time {
+	if len(workUpdates) > 0 && (item.Project.Status == domain.ProjectStatusInProgress || item.Project.Status == domain.ProjectStatusBlocked) {
+		return workUpdates[0].CreatedAt
+	}
+	if item.Project.StartedAt != nil && item.Project.Status == domain.ProjectStatusInProgress {
+		return *item.Project.StartedAt
+	}
 	if item.Project.Status == domain.ProjectStatusApproved {
 		for _, estimate := range estimates {
 			if estimate.Status == domain.EstimateStatusApproved && estimate.DecidedAt != nil {
@@ -204,4 +334,37 @@ func appointmentWindowDescription(appointment domain.Appointment) string {
 		appointment.StartsAt.Local().Format("Jan 2, 3:04 PM"),
 		appointment.EndsAt.Local().Format("Jan 2, 3:04 PM"),
 	)
+}
+
+func defaultAppointmentDecisionDescription(note string, fallback string) string {
+	if value := strings.TrimSpace(note); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func defaultCompletionDecisionDescription(note string, fallback string) string {
+	if value := strings.TrimSpace(note); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func defaultChangeOrderDecisionDescription(note string, fallback string) string {
+	if value := strings.TrimSpace(note); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func completionSubmissionDescription(claim domain.ProjectCompletionClaim) string {
+	description := strings.TrimSpace(claim.Summary)
+	if len(claim.Attachments) == 0 {
+		return description
+	}
+	label := "evidence files attached"
+	if len(claim.Attachments) == 1 {
+		label = "evidence file attached"
+	}
+	return fmt.Sprintf("%s · %d %s", description, len(claim.Attachments), label)
 }

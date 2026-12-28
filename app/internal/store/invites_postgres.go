@@ -63,6 +63,13 @@ func (s *PostgresStore) CreateWorkRequestInvite(ctx context.Context, input Creat
 	if rows != 1 {
 		return domain.WorkRequestInvite{}, ErrWorkRequestNotFound
 	}
+	if _, err := tx.ExecContext(ctx, `
+		update work_requests
+		set visibility=$2
+		where id=$1 and visibility=$3
+	`, input.WorkRequestID, string(domain.WorkRequestVisibilityInviteOnly), string(domain.WorkRequestVisibilityPrivate)); err != nil {
+		return domain.WorkRequestInvite{}, err
+	}
 	if input.RecipientEmail != "" {
 		if _, err := tx.ExecContext(ctx, `
 			insert into email_outbox
@@ -140,6 +147,26 @@ func (s *PostgresStore) RevokeWorkRequestInvite(ctx context.Context, homeownerUs
 	return invite, nil
 }
 
+func revokeCompetingInvitesUsing(ctx context.Context, tx *sql.Tx, workRequestID string, keepInviteID string, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, `
+		update email_outbox
+		set status='canceled', locked_until=null, last_error='another contractor was selected', text_body='', html_body=''
+		where kind='work_request_invite' and status in ('queued','processing')
+		  and aggregate_id in (
+			select id from work_request_invites where work_request_id=$1 and ($2='' or id<>$2)
+		  )
+	`, workRequestID, keepInviteID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `
+		update work_request_invites
+		set revoked_at=$3,
+		    delivery_status=case when delivery_status in ('queued','processing') then 'canceled' else delivery_status end
+		where work_request_id=$1 and ($2='' or id<>$2) and revoked_at is null
+	`, workRequestID, keepInviteID, now.UTC())
+	return err
+}
+
 func (s *PostgresStore) GetInviteTask(ctx context.Context, tokenHash string, now time.Time) (domain.InviteTask, error) {
 	invite, err := getInviteByTokenHashUsing(ctx, s.db, strings.TrimSpace(tokenHash), now)
 	if err != nil {
@@ -147,22 +174,24 @@ func (s *PostgresStore) GetInviteTask(ctx context.Context, tokenHash string, now
 	}
 	row := s.db.QueryRowContext(ctx, `
 		select wr.id, wr.property_id, wr.requested_by_user_id, wr.title, wr.category, wr.area, wr.urgency,
-		       wr.description, wr.preferred_timing, wr.status, wr.created_at,
-		       p.label, p.city, p.region, p.country_code
+		       wr.description, wr.preferred_timing, wr.status, wr.visibility, wr.created_at,
+		       p.label, p.address_line_1, p.address_line_2, p.city, p.region, p.postal_code, p.country_code
 		from work_requests wr join properties p on p.id=wr.property_id where wr.id=$1
 	`, invite.WorkRequestID)
 	var request domain.WorkRequest
 	var property domain.InviteProperty
-	var status string
+	var addressLine1, addressLine2, postalCode string
+	var status, visibility string
 	if err := row.Scan(&request.ID, &request.PropertyID, &request.RequestedByUserID, &request.Title, &request.Category,
-		&request.Area, &request.Urgency, &request.Description, &request.PreferredTiming, &status, &request.CreatedAt,
-		&property.Label, &property.City, &property.Region, &property.CountryCode); err != nil {
+		&request.Area, &request.Urgency, &request.Description, &request.PreferredTiming, &status, &visibility, &request.CreatedAt,
+		&property.Label, &addressLine1, &addressLine2, &property.City, &property.Region, &postalCode, &property.CountryCode); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.InviteTask{}, ErrInviteNotFound
 		}
 		return domain.InviteTask{}, err
 	}
 	request.Status = domain.WorkRequestStatus(status)
+	request.Visibility = domain.WorkRequestVisibility(visibility)
 	request.Attachments, err = s.listWorkRequestAttachmentsByID(ctx, request.ID)
 	if err != nil {
 		return domain.InviteTask{}, err
@@ -171,7 +200,74 @@ func (s *PostgresStore) GetInviteTask(ctx context.Context, tokenHash string, now
 	if err != nil {
 		return domain.InviteTask{}, err
 	}
-	return domain.InviteTask{Invite: invite, WorkRequest: request, Property: property}, nil
+	var response *domain.GuestEstimate
+	estimate, responseErr := scanGuestEstimate(s.db.QueryRowContext(ctx, `
+		select id, invite_id, work_request_id, contractor_name, business_name, email, summary, notes,
+		       available_timing, total_amount_cents, status, decision_note, awarded_project_id, created_at, decided_at
+		from guest_estimates where invite_id=$1 order by created_at desc limit 1
+	`, invite.ID))
+	if responseErr == nil {
+		estimate.LineItems, err = s.listGuestEstimateLineItems(ctx, estimate.ID)
+		if err != nil {
+			return domain.InviteTask{}, err
+		}
+		response = &estimate
+	} else if !errors.Is(responseErr, sql.ErrNoRows) {
+		return domain.InviteTask{}, responseErr
+	}
+	var project *domain.Project
+	appointments := make([]domain.Appointment, 0)
+	messages := make([]domain.ProjectMessage, 0)
+	completionClaims := make([]domain.ProjectCompletionClaim, 0)
+	workUpdates := make([]domain.ProjectWorkUpdate, 0)
+	changeOrders := make([]domain.ChangeOrder, 0)
+	warranties := make([]domain.ProjectWarranty, 0)
+	if response != nil && response.Status == domain.GuestEstimateStatusApproved && response.AwardedProjectID != "" {
+		var awarded domain.Project
+		var projectStatus string
+		if err := s.db.QueryRowContext(ctx, `
+			select id, property_id, work_request_id, contractor_org_id, title, status, created_at, started_at
+			from projects where id=$1
+		`, response.AwardedProjectID).Scan(&awarded.ID, &awarded.PropertyID, &awarded.WorkRequestID, &awarded.ContractorOrgID, &awarded.Title, &projectStatus, &awarded.CreatedAt, &awarded.StartedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return domain.InviteTask{}, ErrProjectNotFound
+			}
+			return domain.InviteTask{}, err
+		}
+		awarded.Status = domain.ProjectStatus(projectStatus)
+		project = &awarded
+		property.AddressLine1 = addressLine1
+		property.AddressLine2 = addressLine2
+		property.PostalCode = postalCode
+		appointments, err = s.ListAppointmentsForProject(ctx, awarded.ID)
+		if err != nil {
+			return domain.InviteTask{}, err
+		}
+		messages, err = s.listMessagesForProjectUsing(ctx, s.db, awarded.ID, false)
+		if err != nil {
+			return domain.InviteTask{}, err
+		}
+		completionClaims, err = s.ListCompletionClaimsForProject(ctx, awarded.ID)
+		if err != nil {
+			return domain.InviteTask{}, err
+		}
+		workUpdates, err = s.ListProjectWorkUpdates(ctx, awarded.ID)
+		if err != nil {
+			return domain.InviteTask{}, err
+		}
+		changeOrders, err = s.ListChangeOrdersForProject(ctx, awarded.ID)
+		if err != nil {
+			return domain.InviteTask{}, err
+		}
+		warranties, err = s.ListProjectWarranties(ctx, awarded.ID)
+		if err != nil {
+			return domain.InviteTask{}, err
+		}
+	}
+	return domain.InviteTask{
+		Invite: invite, WorkRequest: request, Property: property, Response: response,
+		Project: project, Appointments: appointments, Messages: messages, CompletionClaims: completionClaims, WorkUpdates: workUpdates, ChangeOrders: changeOrders, Warranties: warranties,
+	}, nil
 }
 
 func (s *PostgresStore) GetWorkRequestAttachmentForInvite(ctx context.Context, tokenHash string, attachmentID string, now time.Time) (domain.Attachment, error) {
@@ -203,8 +299,20 @@ func (s *PostgresStore) CreateGuestEstimate(ctx context.Context, input CreateGue
 	if err != nil {
 		return domain.GuestEstimate{}, err
 	}
+	if err := tx.QueryRowContext(ctx, `select id from work_request_invites where id=$1 for update`, invite.ID).Scan(&invite.ID); err != nil {
+		return domain.GuestEstimate{}, err
+	}
+	var requestStatus, requestVisibility string
+	if err := tx.QueryRowContext(ctx, `select status, visibility from work_requests where id=$1 for update`, invite.WorkRequestID).Scan(&requestStatus, &requestVisibility); errors.Is(err, sql.ErrNoRows) {
+		return domain.GuestEstimate{}, ErrWorkRequestNotFound
+	} else if err != nil {
+		return domain.GuestEstimate{}, err
+	}
+	if !isWorkRequestAvailable(domain.WorkRequest{Status: domain.WorkRequestStatus(requestStatus), Visibility: domain.WorkRequestVisibility(requestVisibility)}) {
+		return domain.GuestEstimate{}, ErrWorkRequestUnavailable
+	}
 	var exists bool
-	if err := tx.QueryRowContext(ctx, `select exists(select 1 from guest_estimates where invite_id=$1 and lower(email)=lower($2))`, invite.ID, input.Email).Scan(&exists); err != nil {
+	if err := tx.QueryRowContext(ctx, `select exists(select 1 from guest_estimates where invite_id=$1)`, invite.ID).Scan(&exists); err != nil {
 		return domain.GuestEstimate{}, err
 	}
 	if exists {
@@ -214,6 +322,7 @@ func (s *PostgresStore) CreateGuestEstimate(ctx context.Context, input CreateGue
 		ID: newID("gest"), InviteID: invite.ID, WorkRequestID: invite.WorkRequestID,
 		ContractorName: input.ContractorName, BusinessName: input.BusinessName, Email: input.Email,
 		Summary: input.Summary, Notes: input.Notes, AvailableTiming: input.AvailableTiming, TotalAmountCents: total,
+		Status:    domain.GuestEstimateStatusSubmitted,
 		LineItems: make([]domain.GuestEstimateLineItem, 0, len(input.LineItems)), CreatedAt: input.Now.UTC(),
 	}
 	for position, item := range input.LineItems {
@@ -222,10 +331,10 @@ func (s *PostgresStore) CreateGuestEstimate(ctx context.Context, input CreateGue
 		})
 	}
 	_, err = tx.ExecContext(ctx, `
-		insert into guest_estimates (id, invite_id, work_request_id, contractor_name, business_name, email, summary, notes, available_timing, total_amount_cents, created_at)
-		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		insert into guest_estimates (id, invite_id, work_request_id, contractor_name, business_name, email, summary, notes, available_timing, total_amount_cents, status, created_at)
+		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 	`, estimate.ID, estimate.InviteID, estimate.WorkRequestID, estimate.ContractorName, estimate.BusinessName,
-		estimate.Email, estimate.Summary, estimate.Notes, estimate.AvailableTiming, estimate.TotalAmountCents, estimate.CreatedAt)
+		estimate.Email, estimate.Summary, estimate.Notes, estimate.AvailableTiming, estimate.TotalAmountCents, string(estimate.Status), estimate.CreatedAt)
 	if err != nil {
 		return domain.GuestEstimate{}, err
 	}
@@ -256,7 +365,8 @@ func (s *PostgresStore) ListGuestEstimates(ctx context.Context, homeownerUserID 
 		return nil, ErrWorkRequestNotFound
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		select id, invite_id, work_request_id, contractor_name, business_name, email, summary, notes, available_timing, total_amount_cents, created_at
+		select id, invite_id, work_request_id, contractor_name, business_name, email, summary, notes,
+		       available_timing, total_amount_cents, status, decision_note, awarded_project_id, created_at, decided_at
 		from guest_estimates where work_request_id=$1 order by created_at desc
 	`, strings.TrimSpace(workRequestID))
 	if err != nil {
@@ -324,15 +434,29 @@ func scanWorkRequestInvite(scanner interface{ Scan(...any) error }) (domain.Work
 
 func scanGuestEstimate(scanner interface{ Scan(...any) error }) (domain.GuestEstimate, error) {
 	var estimate domain.GuestEstimate
+	var status string
+	var awardedProjectID sql.NullString
+	var decidedAt sql.NullTime
 	err := scanner.Scan(&estimate.ID, &estimate.InviteID, &estimate.WorkRequestID, &estimate.ContractorName,
 		&estimate.BusinessName, &estimate.Email, &estimate.Summary, &estimate.Notes, &estimate.AvailableTiming,
-		&estimate.TotalAmountCents, &estimate.CreatedAt)
+		&estimate.TotalAmountCents, &status, &estimate.DecisionNote, &awardedProjectID, &estimate.CreatedAt, &decidedAt)
+	estimate.Status = domain.GuestEstimateStatus(status)
+	if awardedProjectID.Valid {
+		estimate.AwardedProjectID = awardedProjectID.String
+	}
+	if decidedAt.Valid {
+		estimate.DecidedAt = &decidedAt.Time
+	}
 	estimate.LineItems = []domain.GuestEstimateLineItem{}
 	return estimate, err
 }
 
 func (s *PostgresStore) listGuestEstimateLineItems(ctx context.Context, estimateID string) ([]domain.GuestEstimateLineItem, error) {
-	rows, err := s.db.QueryContext(ctx, `select id, guest_estimate_id, label, amount_cents, position from guest_estimate_line_items where guest_estimate_id=$1 order by position`, estimateID)
+	return listGuestEstimateLineItemsUsing(ctx, s.db, estimateID)
+}
+
+func listGuestEstimateLineItemsUsing(ctx context.Context, db sqlQuerier, estimateID string) ([]domain.GuestEstimateLineItem, error) {
+	rows, err := db.QueryContext(ctx, `select id, guest_estimate_id, label, amount_cents, position from guest_estimate_line_items where guest_estimate_id=$1 order by position`, estimateID)
 	if err != nil {
 		return nil, err
 	}

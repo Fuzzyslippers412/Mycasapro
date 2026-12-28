@@ -53,6 +53,12 @@ func (s *MemoryStore) CreateWorkRequestInvite(_ context.Context, input CreateWor
 		CreatedAt:       createdAt,
 	}
 	s.invites = append(s.invites, memoryWorkRequestInvite{Invite: invite, TokenHash: input.TokenHash})
+	for index := range s.workRequests {
+		if s.workRequests[index].ID == request.ID && s.workRequests[index].Visibility == domain.WorkRequestVisibilityPrivate {
+			s.workRequests[index].Visibility = domain.WorkRequestVisibilityInviteOnly
+			break
+		}
+	}
 	if input.RecipientEmail != "" {
 		s.emailOutbox = append(s.emailOutbox, domain.EmailNotification{
 			ID: newID("mail"), Kind: "work_request_invite", AggregateID: invite.ID,
@@ -128,12 +134,52 @@ func (s *MemoryStore) GetInviteTask(_ context.Context, tokenHash string, now tim
 	}
 	request.Attachments = s.listWorkRequestAttachmentsLocked(request.ID)
 	request.GuestEstimateCount = s.guestEstimateCountLocked(request.ID)
+	var response *domain.GuestEstimate
+	var project *domain.Project
+	appointments := make([]domain.Appointment, 0)
+	messages := make([]domain.ProjectMessage, 0)
+	completionClaims := make([]domain.ProjectCompletionClaim, 0)
+	workUpdates := make([]domain.ProjectWorkUpdate, 0)
+	changeOrders := make([]domain.ChangeOrder, 0)
+	warranties := make([]domain.ProjectWarranty, 0)
+	for index := len(s.guestEstimates) - 1; index >= 0; index-- {
+		if s.guestEstimates[index].InviteID == stored.Invite.ID {
+			value := s.guestEstimates[index]
+			response = &value
+			if value.Status == domain.GuestEstimateStatusApproved && value.AwardedProjectID != "" {
+				if awardedProject, found := s.projectByIDLocked(value.AwardedProjectID); found {
+					project = &awardedProject
+					appointments = s.listAppointmentsForProjectLocked(awardedProject.ID)
+					messages = s.listMessagesForProjectLocked(awardedProject.ID, false)
+					completionClaims = s.listCompletionClaimsForProjectLocked(awardedProject.ID)
+					workUpdates = s.listProjectWorkUpdatesLocked(awardedProject.ID)
+					changeOrders = s.listChangeOrdersForProjectLocked(awardedProject.ID)
+					warranties = s.listProjectWarrantiesLocked(awardedProject.ID)
+				}
+			}
+			break
+		}
+	}
+	inviteProperty := domain.InviteProperty{
+		Label: property.Label, City: property.City, Region: property.Region, CountryCode: property.CountryCode,
+	}
+	if project != nil {
+		inviteProperty.AddressLine1 = property.AddressLine1
+		inviteProperty.AddressLine2 = property.AddressLine2
+		inviteProperty.PostalCode = property.PostalCode
+	}
 	return domain.InviteTask{
-		Invite:      stored.Invite,
-		WorkRequest: request,
-		Property: domain.InviteProperty{
-			Label: property.Label, City: property.City, Region: property.Region, CountryCode: property.CountryCode,
-		},
+		Invite:           stored.Invite,
+		WorkRequest:      request,
+		Response:         response,
+		Project:          project,
+		Appointments:     appointments,
+		Messages:         messages,
+		CompletionClaims: completionClaims,
+		WorkUpdates:      workUpdates,
+		ChangeOrders:     changeOrders,
+		Warranties:       warranties,
+		Property:         inviteProperty,
 	}, nil
 }
 
@@ -163,8 +209,15 @@ func (s *MemoryStore) CreateGuestEstimate(_ context.Context, input CreateGuestEs
 	if err != nil {
 		return domain.GuestEstimate{}, err
 	}
+	request, ok := s.workRequestByIDLocked(stored.Invite.WorkRequestID)
+	if !ok {
+		return domain.GuestEstimate{}, ErrWorkRequestNotFound
+	}
+	if !isWorkRequestAvailable(request) {
+		return domain.GuestEstimate{}, ErrWorkRequestUnavailable
+	}
 	for _, existing := range s.guestEstimates {
-		if existing.InviteID == stored.Invite.ID && strings.EqualFold(existing.Email, input.Email) {
+		if existing.InviteID == stored.Invite.ID {
 			return domain.GuestEstimate{}, ErrEstimateUnavailable
 		}
 	}
@@ -179,7 +232,8 @@ func (s *MemoryStore) CreateGuestEstimate(_ context.Context, input CreateGuestEs
 		ID: estimateID, InviteID: stored.Invite.ID, WorkRequestID: stored.Invite.WorkRequestID,
 		ContractorName: input.ContractorName, BusinessName: input.BusinessName, Email: input.Email,
 		Summary: input.Summary, Notes: input.Notes, AvailableTiming: input.AvailableTiming,
-		TotalAmountCents: total, LineItems: lineItems, CreatedAt: input.Now.UTC(),
+		TotalAmountCents: total, Status: domain.GuestEstimateStatusSubmitted,
+		LineItems: lineItems, CreatedAt: input.Now.UTC(),
 	}
 	s.guestEstimates = append(s.guestEstimates, estimate)
 	for index := range s.workRequests {

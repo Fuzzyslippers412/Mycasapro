@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -50,58 +52,6 @@ func TestPostgresStoreCreateProperty(t *testing.T) {
 	}
 	if property.HomeownerUserID != "homeowner-1" {
 		t.Fatalf("homeowner mismatch: got=%s", property.HomeownerUserID)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatalf("expectations: %v", err)
-	}
-}
-
-func TestPostgresStoreCreateProjectFromRequest(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	if err != nil {
-		t.Fatalf("sqlmock: %v", err)
-	}
-	defer db.Close()
-
-	repo := NewPostgresStore(db)
-	now := time.Now().UTC()
-
-	mock.ExpectBegin()
-	mock.ExpectQuery("select exists \\(select 1 from organizations where id = \\$1\\)").
-		WithArgs("org-1").
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-	mock.ExpectQuery("select exists \\(").
-		WithArgs("org-1", "contractor-1").
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-	mock.ExpectQuery("select id, property_id, requested_by_user_id, title, category, area, urgency, description, preferred_timing, status, created_at").
-		WithArgs("req-1").
-		WillReturnRows(sqlmock.NewRows([]string{
-			"id", "property_id", "requested_by_user_id", "title", "category", "area", "urgency", "description", "preferred_timing", "status", "created_at",
-		}).AddRow("req-1", "prop-1", "homeowner-1", "Sink leak", "plumbing", "kitchen", "high", "Leak under sink", "weekday mornings", "new", now))
-	mock.ExpectExec("insert into projects").
-		WithArgs(sqlmock.AnyArg(), "prop-1", "req-1", "org-1", "Sink leak", string(domain.ProjectStatusDraft), sqlmock.AnyArg()).
-		WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectExec("update work_requests").
-		WithArgs("req-1", string(domain.WorkRequestStatusConverted)).
-		WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectExec("insert into property_assignments").
-		WithArgs("prop-1", "org-1", "service_provider", sqlmock.AnyArg()).
-		WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectCommit()
-
-	project, err := repo.CreateProjectFromRequest(context.Background(), CreateProjectFromRequestInput{
-		ContractorUserID: "contractor-1",
-		OrganizationID:   "org-1",
-		WorkRequestID:    "req-1",
-	})
-	if err != nil {
-		t.Fatalf("create project from request: %v", err)
-	}
-	if project.ContractorOrgID != "org-1" {
-		t.Fatalf("contractor org mismatch: got=%s", project.ContractorOrgID)
-	}
-	if project.WorkRequestID != "req-1" {
-		t.Fatalf("work request mismatch: got=%s", project.WorkRequestID)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("expectations: %v", err)
@@ -191,7 +141,7 @@ func TestPostgresStoreCreateAppointment(t *testing.T) {
 		WithArgs("org-3", "contractor-3").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 	mock.ExpectExec("insert into appointments").
-		WithArgs(sqlmock.AnyArg(), "proj-3", "org-3", "Walkthrough", "Bring ladder.", startsAt, endsAt, string(domain.AppointmentStatusScheduled), sqlmock.AnyArg()).
+		WithArgs(sqlmock.AnyArg(), "proj-3", "org-3", "Walkthrough", "Bring ladder.", startsAt, endsAt, string(domain.AppointmentStatusProposed), sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 
@@ -206,7 +156,7 @@ func TestPostgresStoreCreateAppointment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create appointment: %v", err)
 	}
-	if appointment.Status != domain.AppointmentStatusScheduled {
+	if appointment.Status != domain.AppointmentStatusProposed {
 		t.Fatalf("appointment status mismatch: got=%s", appointment.Status)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -231,8 +181,23 @@ func TestPostgresStoreCreateInvoice(t *testing.T) {
 	mock.ExpectQuery("select exists \\(").
 		WithArgs("org-4", "contractor-4").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+	mock.ExpectQuery("coalesce\\(\\(select sum\\(total_amount_cents\\)").
+		WithArgs("proj-4", string(domain.EstimateStatusApproved), string(domain.ChangeOrderStatusApproved)).
+		WillReturnRows(sqlmock.NewRows([]string{"approved_scope"}).AddRow(int64(12000)))
+	mock.ExpectQuery("select coalesce\\(sum\\(amount_cents\\), 0\\) from invoices").
+		WithArgs("proj-4").
+		WillReturnRows(sqlmock.NewRows([]string{"already_invoiced"}).AddRow(int64(0)))
+	mock.ExpectQuery("select summary, total_amount_cents from estimates").
+		WithArgs("est-4", "proj-4", string(domain.EstimateStatusApproved)).
+		WillReturnRows(sqlmock.NewRows([]string{"summary", "total_amount_cents"}).AddRow("Approved repair", int64(12000)))
+	mock.ExpectQuery("select coalesce\\(sum\\(ia.amount_cents\\), 0\\)").
+		WithArgs("proj-4", string(domain.InvoiceScopeEstimate), "est-4").
+		WillReturnRows(sqlmock.NewRows([]string{"coalesce"}).AddRow(int64(0)))
 	mock.ExpectExec("insert into invoices").
 		WithArgs(sqlmock.AnyArg(), "proj-4", "org-4", "Deposit invoice", "", int64(6500), int64(0), int64(6500), string(domain.InvoiceStatusSent), dueAt, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), nil).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("insert into invoice_allocations").
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), string(domain.InvoiceScopeEstimate), "est-4", "Approved repair", int64(6500)).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 
@@ -242,12 +207,18 @@ func TestPostgresStoreCreateInvoice(t *testing.T) {
 		Summary:          "Deposit invoice",
 		AmountCents:      6500,
 		DueAt:            dueAt,
+		Allocations: []InvoiceAllocationInput{{
+			SourceType: domain.InvoiceScopeEstimate, SourceID: "est-4", AmountCents: 6500,
+		}},
 	})
 	if err != nil {
 		t.Fatalf("create invoice: %v", err)
 	}
 	if invoice.OutstandingAmountCents != 6500 {
 		t.Fatalf("outstanding amount mismatch: got=%d", invoice.OutstandingAmountCents)
+	}
+	if len(invoice.Allocations) != 1 || invoice.Allocations[0].SourceLabel != "Approved repair" {
+		t.Fatalf("invoice allocation mismatch: %+v", invoice.Allocations)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("expectations: %v", err)
@@ -271,8 +242,11 @@ func TestPostgresStoreRecordInvoicePayment(t *testing.T) {
 	mock.ExpectQuery("select amount_cents, amount_paid_cents, outstanding_amount_cents, status").
 		WithArgs("inv-4", "proj-4").
 		WillReturnRows(sqlmock.NewRows([]string{"amount_cents", "amount_paid_cents", "outstanding_amount_cents", "status"}).AddRow(int64(6500), int64(0), int64(6500), string(domain.InvoiceStatusSent)))
+	mock.ExpectQuery("select id, checkout_expires_at").
+		WithArgs("inv-4", string(domain.PaymentAttemptPending)).
+		WillReturnError(sql.ErrNoRows)
 	mock.ExpectExec("insert into invoice_payments").
-		WithArgs(sqlmock.AnyArg(), "inv-4", "homeowner-4", int64(6500), "Paid in full.", sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WithArgs(sqlmock.AnyArg(), "inv-4", "homeowner-4", int64(6500), "manual", "bank_transfer", "BANK-004", "Paid in full.", sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec("update invoices").
 		WithArgs("inv-4", int64(6500), int64(0), string(domain.InvoiceStatusPaid), sqlmock.AnyArg(), sqlmock.AnyArg()).
@@ -282,9 +256,13 @@ func TestPostgresStoreRecordInvoicePayment(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "project_id", "contractor_org_id", "summary", "notes", "amount_cents", "amount_paid_cents", "outstanding_amount_cents", "status", "due_at", "created_at", "updated_at", "issued_at", "paid_at",
 		}).AddRow("inv-4", "proj-4", "org-4", "Deposit invoice", "", int64(6500), int64(6500), int64(0), string(domain.InvoiceStatusPaid), now.Add(24*time.Hour), now, now, now, now))
-	mock.ExpectQuery("select id, invoice_id, payer_user_id, amount_cents, note, paid_at, created_at").
+	mock.ExpectQuery("select id, invoice_id, source_type, source_id, source_label, amount_cents").
 		WithArgs("inv-4").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "invoice_id", "payer_user_id", "amount_cents", "note", "paid_at", "created_at"}).AddRow("pay-4", "inv-4", "homeowner-4", int64(6500), "Paid in full.", now, now))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "invoice_id", "source_type", "source_id", "source_label", "amount_cents"}).
+			AddRow("ial-4", "inv-4", string(domain.InvoiceScopeEstimate), "est-4", "Approved repair", int64(6500)))
+	mock.ExpectQuery("select id, invoice_id, payer_user_id, amount_cents, source, method, reference, provider_payment_id, note, paid_at, created_at").
+		WithArgs("inv-4").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "invoice_id", "payer_user_id", "amount_cents", "source", "method", "reference", "provider_payment_id", "note", "paid_at", "created_at"}).AddRow("pay-4", "inv-4", "homeowner-4", int64(6500), "manual", "bank_transfer", "BANK-004", nil, "Paid in full.", now, now))
 	mock.ExpectCommit()
 
 	invoice, err := repo.RecordInvoicePayment(context.Background(), RecordInvoicePaymentInput{
@@ -292,6 +270,8 @@ func TestPostgresStoreRecordInvoicePayment(t *testing.T) {
 		ProjectID:       "proj-4",
 		InvoiceID:       "inv-4",
 		AmountCents:     6500,
+		Method:          "bank_transfer",
+		Reference:       "BANK-004",
 		Note:            "Paid in full.",
 	})
 	if err != nil {
@@ -367,6 +347,9 @@ func TestPostgresStoreQueuesAndCompletesInvitationEmail(t *testing.T) {
 	mock.ExpectExec("insert into work_request_invites").
 		WithArgs(sqlmock.AnyArg(), "request-mail", "homeowner-mail", tokenHash, "Jordan", "jordan@example.com", string(domain.EmailDeliveryQueued), expiresAt, sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("update work_requests").
+		WithArgs("request-mail", string(domain.WorkRequestVisibilityInviteOnly), string(domain.WorkRequestVisibilityPrivate)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("insert into email_outbox").
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), "jordan@example.com", "Repair invitation", "Review the repair", "<p>Review the repair</p>", sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(1, 1))
@@ -447,6 +430,39 @@ func TestPostgresStoreRevocationCancelsQueuedInvitationEmail(t *testing.T) {
 	}
 	if invite.RevokedAt == nil || invite.DeliveryStatus != domain.EmailDeliveryCanceled {
 		t.Fatalf("revoked invitation mismatch: %+v", invite)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("expectations: %v", err)
+	}
+}
+
+func TestPostgresStoreBlocksManualPaymentDuringActiveCheckout(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	repo := NewPostgresStore(db)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("select p.homeowner_user_id").
+		WithArgs("proj-online").
+		WillReturnRows(sqlmock.NewRows([]string{"homeowner_user_id"}).AddRow("homeowner-online"))
+	mock.ExpectQuery("select amount_cents, amount_paid_cents, outstanding_amount_cents, status").
+		WithArgs("inv-online", "proj-online").
+		WillReturnRows(sqlmock.NewRows([]string{"amount_cents", "amount_paid_cents", "outstanding_amount_cents", "status"}).
+			AddRow(int64(5000), int64(0), int64(5000), string(domain.InvoiceStatusSent)))
+	mock.ExpectQuery("select id, checkout_expires_at").
+		WithArgs("inv-online", string(domain.PaymentAttemptPending)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "checkout_expires_at"}).AddRow("pat-online", time.Now().UTC().Add(time.Hour)))
+	mock.ExpectRollback()
+
+	_, err = repo.RecordInvoicePayment(context.Background(), RecordInvoicePaymentInput{
+		HomeownerUserID: "homeowner-online", ProjectID: "proj-online", InvoiceID: "inv-online",
+		AmountCents: 5000, Method: "bank_transfer",
+	})
+	if !errors.Is(err, ErrPaymentCheckoutInProgress) {
+		t.Fatalf("expected active checkout conflict, got %v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("expectations: %v", err)

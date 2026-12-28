@@ -95,7 +95,8 @@ func (s *PostgresStore) CreateWorkRequest(ctx context.Context, input CreateWorkR
 		strings.TrimSpace(input.Category) == "" ||
 		strings.TrimSpace(input.Area) == "" ||
 		strings.TrimSpace(input.Urgency) == "" ||
-		strings.TrimSpace(input.Description) == "" {
+		strings.TrimSpace(input.Description) == "" ||
+		!isHomeownerSelectableVisibility(normalizedWorkRequestVisibility(input.Visibility)) {
 		return domain.WorkRequest{}, ErrInvalidInput
 	}
 
@@ -110,6 +111,7 @@ func (s *PostgresStore) CreateWorkRequest(ctx context.Context, input CreateWorkR
 		Description:       strings.TrimSpace(input.Description),
 		PreferredTiming:   strings.TrimSpace(input.PreferredTiming),
 		Status:            domain.WorkRequestStatusNew,
+		Visibility:        normalizedWorkRequestVisibility(input.Visibility),
 		Attachments:       []domain.Attachment{},
 		CreatedAt:         time.Now().UTC(),
 	}
@@ -136,9 +138,9 @@ func (s *PostgresStore) CreateWorkRequest(ctx context.Context, input CreateWorkR
 
 	_, err = tx.ExecContext(ctx, `
 		insert into work_requests (
-			id, property_id, requested_by_user_id, title, category, area, urgency, description, preferred_timing, status, created_at
-		) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-	`, workRequest.ID, workRequest.PropertyID, workRequest.RequestedByUserID, workRequest.Title, workRequest.Category, workRequest.Area, workRequest.Urgency, workRequest.Description, workRequest.PreferredTiming, string(workRequest.Status), workRequest.CreatedAt)
+			id, property_id, requested_by_user_id, title, category, area, urgency, description, preferred_timing, status, visibility, created_at
+		) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+	`, workRequest.ID, workRequest.PropertyID, workRequest.RequestedByUserID, workRequest.Title, workRequest.Category, workRequest.Area, workRequest.Urgency, workRequest.Description, workRequest.PreferredTiming, string(workRequest.Status), string(workRequest.Visibility), workRequest.CreatedAt)
 	if err != nil {
 		return domain.WorkRequest{}, err
 	}
@@ -149,9 +151,38 @@ func (s *PostgresStore) CreateWorkRequest(ctx context.Context, input CreateWorkR
 	return workRequest, nil
 }
 
+func (s *PostgresStore) UpdateWorkRequestVisibility(ctx context.Context, input UpdateWorkRequestVisibilityInput) (domain.WorkRequest, error) {
+	if strings.TrimSpace(input.HomeownerUserID) == "" || strings.TrimSpace(input.WorkRequestID) == "" || !isHomeownerSelectableVisibility(input.Visibility) {
+		return domain.WorkRequest{}, ErrInvalidInput
+	}
+	row := s.db.QueryRowContext(ctx, `
+		update work_requests
+		set visibility = $3
+		where id = $1 and requested_by_user_id = $2
+		  and status not in ($4, $5)
+		  and visibility not in ($6, $7)
+		returning id, property_id, requested_by_user_id, title, category, area, urgency, description, preferred_timing, status, visibility, created_at
+	`, strings.TrimSpace(input.WorkRequestID), strings.TrimSpace(input.HomeownerUserID), string(input.Visibility),
+		string(domain.WorkRequestStatusConverted), string(domain.WorkRequestStatusDeclined),
+		string(domain.WorkRequestVisibilityAwarded), string(domain.WorkRequestVisibilityClosed))
+	workRequest, err := scanWorkRequest(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		var owned bool
+		if checkErr := s.db.QueryRowContext(ctx, `select exists(select 1 from work_requests where id=$1 and requested_by_user_id=$2)`,
+			strings.TrimSpace(input.WorkRequestID), strings.TrimSpace(input.HomeownerUserID)).Scan(&owned); checkErr != nil {
+			return domain.WorkRequest{}, checkErr
+		}
+		if !owned {
+			return domain.WorkRequest{}, ErrWorkRequestNotFound
+		}
+		return domain.WorkRequest{}, ErrWorkRequestUnavailable
+	}
+	return workRequest, err
+}
+
 func (s *PostgresStore) ListWorkRequests(ctx context.Context, homeownerUserID string) ([]domain.WorkRequest, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		select id, property_id, requested_by_user_id, title, category, area, urgency, description, preferred_timing, status, created_at
+		select id, property_id, requested_by_user_id, title, category, area, urgency, description, preferred_timing, status, visibility, created_at
 		from work_requests
 		where requested_by_user_id = $1
 		order by created_at desc
@@ -184,6 +215,10 @@ func (s *PostgresStore) ListWorkRequests(ctx context.Context, homeownerUserID st
 		if err != nil {
 			return nil, err
 		}
+		if err := s.db.QueryRowContext(ctx, `select count(*) from opportunity_interests where work_request_id=$1 and status=$2`,
+			out[index].ID, string(domain.OpportunityInterestStatusInterested)).Scan(&out[index].InterestCount); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -201,13 +236,16 @@ func (s *PostgresStore) GetHomeownerDashboard(ctx context.Context, homeownerUser
 	if err != nil {
 		return domain.HomeownerDashboard{}, err
 	}
+	activeProjects, projectHistory := partitionProjectWorkspace(projects)
 
 	summary := domain.DashboardSummary{
 		PropertyCount:           len(properties),
 		ScheduledVisitCount:     0,
-		ActiveProjectCount:      len(projects),
+		ActiveProjectCount:      len(activeProjects),
+		CompletedProjectCount:   completedProjectCount(projectHistory),
 		OutstandingInvoiceCount: 0,
 		RequestsByStatus:        map[string]int{},
+		OpenRepairCount:         len(activeProjects),
 	}
 	for _, workRequest := range workRequests {
 		summary.RequestsByStatus[string(workRequest.Status)]++
@@ -220,7 +258,8 @@ func (s *PostgresStore) GetHomeownerDashboard(ctx context.Context, homeownerUser
 			summary.OpenRepairCount++
 		}
 	}
-	for _, project := range projects {
+	now := time.Now().UTC()
+	for _, project := range activeProjects {
 		latest, ok, err := s.latestEstimateForProject(ctx, project.Project.ID)
 		if err != nil {
 			return domain.HomeownerDashboard{}, err
@@ -232,7 +271,31 @@ func (s *PostgresStore) GetHomeownerDashboard(ctx context.Context, homeownerUser
 		if err != nil {
 			return domain.HomeownerDashboard{}, err
 		}
-		summary.ScheduledVisitCount += len(appointments)
+		for _, appointment := range appointments {
+			switch appointment.Status {
+			case domain.AppointmentStatusProposed:
+				summary.PendingApprovalCount++
+			case domain.AppointmentStatusScheduled:
+				if appointment.EndsAt.Before(now) {
+					continue
+				}
+				summary.ScheduledVisitCount++
+			}
+		}
+		invoices, err := s.ListInvoicesForProject(ctx, project.Project.ID)
+		if err != nil {
+			return domain.HomeownerDashboard{}, err
+		}
+		for _, invoice := range invoices {
+			if invoice.OutstandingAmountCents > 0 {
+				summary.OutstandingInvoiceCount++
+			}
+		}
+		if project.Project.Status == domain.ProjectStatusCompletionReview {
+			summary.PendingApprovalCount++
+		}
+	}
+	for _, project := range projectHistory {
 		invoices, err := s.ListInvoicesForProject(ctx, project.Project.ID)
 		if err != nil {
 			return domain.HomeownerDashboard{}, err
@@ -249,7 +312,8 @@ func (s *PostgresStore) GetHomeownerDashboard(ctx context.Context, homeownerUser
 		Summary:         summary,
 		Properties:      properties,
 		WorkRequests:    workRequests,
-		ActiveProjects:  projects,
+		ActiveProjects:  activeProjects,
+		ProjectHistory:  projectHistory,
 	}, nil
 }
 
@@ -296,7 +360,9 @@ func (s *PostgresStore) CreateOrganization(ctx context.Context, input CreateOrga
 
 func (s *PostgresStore) ListOrganizations(ctx context.Context, contractorUserID string) ([]domain.Organization, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		select o.id, o.name, o.kind, o.created_at
+		select o.id, o.name, o.kind, o.payment_provider, o.payment_account_id,
+			o.payment_details_submitted, o.payment_charges_enabled, o.payment_payouts_enabled,
+			o.payment_account_updated_at, o.created_at
 		from organizations o
 		join organization_members om on om.organization_id = o.id
 		where om.user_id = $1
@@ -309,8 +375,34 @@ func (s *PostgresStore) ListOrganizations(ctx context.Context, contractorUserID 
 
 	out := make([]domain.Organization, 0)
 	for rows.Next() {
-		var org domain.Organization
-		if err := rows.Scan(&org.ID, &org.Name, &org.Kind, &org.CreatedAt); err != nil {
+		org, err := scanOrganization(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, org)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) ListServiceProvidersForHomeowner(ctx context.Context, homeownerUserID string) ([]domain.Organization, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		select distinct o.id, o.name, o.kind, o.payment_provider, o.payment_account_id,
+			o.payment_details_submitted, o.payment_charges_enabled, o.payment_payouts_enabled,
+			o.payment_account_updated_at, o.created_at
+		from organizations o
+		join projects pr on pr.contractor_org_id = o.id
+		join properties p on p.id = pr.property_id
+		where p.homeowner_user_id = $1
+		order by o.name asc, o.id asc
+	`, strings.TrimSpace(homeownerUserID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.Organization, 0)
+	for rows.Next() {
+		org, err := scanOrganization(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, org)
@@ -326,26 +418,36 @@ func (s *PostgresStore) GetContractorDashboard(ctx context.Context, contractorUs
 
 	requestRows, err := s.db.QueryContext(ctx, `
 		select
-			wr.id, wr.property_id, wr.requested_by_user_id, wr.title, wr.category, wr.area, wr.urgency, wr.description, wr.preferred_timing, wr.status, wr.created_at,
-			p.id, p.homeowner_user_id, p.label, p.address_line_1, p.address_line_2, p.city, p.region, p.postal_code, p.country_code, p.created_at
+			wr.id, wr.property_id, wr.requested_by_user_id, wr.title, wr.category, wr.area, wr.urgency, wr.description, wr.preferred_timing, wr.status, wr.visibility, wr.created_at,
+			(select count(*) from opportunity_interests counts where counts.work_request_id=wr.id and counts.status=$1),
+			p.label, p.city, p.region, p.country_code
 		from work_requests wr
 		join properties p on p.id = wr.property_id
-		where wr.status not in ($1, $2)
+		where wr.visibility=$2 and wr.status not in ($3, $4)
 		order by wr.created_at desc
-	`, string(domain.WorkRequestStatusConverted), string(domain.WorkRequestStatusDeclined))
+	`, string(domain.OpportunityInterestStatusInterested), string(domain.WorkRequestVisibilityQualifiedMarketplace),
+		string(domain.WorkRequestStatusConverted), string(domain.WorkRequestStatusDeclined))
 	if err != nil {
 		return domain.ContractorDashboard{}, err
 	}
 	available := make([]domain.ContractorInboxItem, 0)
 	for requestRows.Next() {
-		workRequest, property, err := scanInboxItem(requestRows)
-		if err != nil {
+		var item domain.ContractorInboxItem
+		item.WorkRequest.Attachments = []domain.Attachment{}
+		item.Interests = []domain.OpportunityInterest{}
+		var requestStatus, requestVisibility string
+		if err := requestRows.Scan(
+			&item.WorkRequest.ID, &item.WorkRequest.PropertyID, &item.WorkRequest.RequestedByUserID,
+			&item.WorkRequest.Title, &item.WorkRequest.Category, &item.WorkRequest.Area, &item.WorkRequest.Urgency,
+			&item.WorkRequest.Description, &item.WorkRequest.PreferredTiming, &requestStatus, &requestVisibility,
+			&item.WorkRequest.CreatedAt, &item.WorkRequest.InterestCount,
+			&item.Property.Label, &item.Property.City, &item.Property.Region, &item.Property.CountryCode,
+		); err != nil {
 			return domain.ContractorDashboard{}, err
 		}
-		available = append(available, domain.ContractorInboxItem{
-			WorkRequest: workRequest,
-			Property:    property,
-		})
+		item.WorkRequest.Status = domain.WorkRequestStatus(requestStatus)
+		item.WorkRequest.Visibility = domain.WorkRequestVisibility(requestVisibility)
+		available = append(available, item)
 	}
 	if err := requestRows.Err(); err != nil {
 		_ = requestRows.Close()
@@ -354,25 +456,28 @@ func (s *PostgresStore) GetContractorDashboard(ctx context.Context, contractorUs
 	if err := requestRows.Close(); err != nil {
 		return domain.ContractorDashboard{}, err
 	}
-	for index := range available {
-		attachments, err := s.listWorkRequestAttachmentsByID(ctx, available[index].WorkRequest.ID)
-		if err != nil {
-			return domain.ContractorDashboard{}, err
-		}
-		available[index].WorkRequest.Attachments = attachments
+	interestsByRequest, err := s.opportunityInterestsForContractor(ctx, contractorUserID)
+	if err != nil {
+		return domain.ContractorDashboard{}, err
 	}
-
+	for index := range available {
+		if interests, ok := interestsByRequest[available[index].WorkRequest.ID]; ok {
+			available[index].Interests = interests
+		}
+	}
 	projects, err := s.ListProjectsForContractor(ctx, contractorUserID)
 	if err != nil {
 		return domain.ContractorDashboard{}, err
 	}
+	activeProjects, projectHistory := partitionProjectWorkspace(projects)
 
 	summary := domain.ContractorDashboardSummary{
 		OrganizationCount:     len(organizations),
 		AvailableRequestCount: len(available),
-		ActiveProjectCount:    len(projects),
+		ActiveProjectCount:    len(activeProjects),
+		CompletedProjectCount: completedProjectCount(projectHistory),
 	}
-	for _, project := range projects {
+	for _, project := range activeProjects {
 		latest, ok, err := s.latestEstimateForProject(ctx, project.Project.ID)
 		if err != nil {
 			return domain.ContractorDashboard{}, err
@@ -387,108 +492,9 @@ func (s *PostgresStore) GetContractorDashboard(ctx context.Context, contractorUs
 		Summary:           summary,
 		Organizations:     organizations,
 		AvailableRequests: available,
-		ActiveProjects:    projects,
+		ActiveProjects:    activeProjects,
+		ProjectHistory:    projectHistory,
 	}, nil
-}
-
-func (s *PostgresStore) CreateProjectFromRequest(ctx context.Context, input CreateProjectFromRequestInput) (domain.Project, error) {
-	if strings.TrimSpace(input.ContractorUserID) == "" ||
-		strings.TrimSpace(input.OrganizationID) == "" ||
-		strings.TrimSpace(input.WorkRequestID) == "" {
-		return domain.Project{}, ErrInvalidInput
-	}
-
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{})
-	if err != nil {
-		return domain.Project{}, err
-	}
-	defer rollback(tx)
-
-	var orgExists bool
-	if err := tx.QueryRowContext(ctx, `select exists (select 1 from organizations where id = $1)`, strings.TrimSpace(input.OrganizationID)).Scan(&orgExists); err != nil {
-		return domain.Project{}, err
-	}
-	if !orgExists {
-		return domain.Project{}, ErrOrganizationNotFound
-	}
-
-	var membershipExists bool
-	if err := tx.QueryRowContext(ctx, `
-		select exists (
-			select 1
-			from organization_members
-			where organization_id = $1 and user_id = $2
-		)
-	`, strings.TrimSpace(input.OrganizationID), strings.TrimSpace(input.ContractorUserID)).Scan(&membershipExists); err != nil {
-		return domain.Project{}, err
-	}
-	if !membershipExists {
-		return domain.Project{}, ErrForbidden
-	}
-
-	var workRequest domain.WorkRequest
-	row := tx.QueryRowContext(ctx, `
-		select id, property_id, requested_by_user_id, title, category, area, urgency, description, preferred_timing, status, created_at
-		from work_requests
-		where id = $1
-		for update
-	`, strings.TrimSpace(input.WorkRequestID))
-	if err := scanWorkRequestRow(row, &workRequest); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.Project{}, ErrWorkRequestNotFound
-		}
-		return domain.Project{}, err
-	}
-
-	if workRequest.Status == domain.WorkRequestStatusConverted || workRequest.Status == domain.WorkRequestStatusDeclined {
-		return domain.Project{}, ErrWorkRequestUnavailable
-	}
-
-	title := strings.TrimSpace(input.Title)
-	if title == "" {
-		title = workRequest.Title
-	}
-
-	project := domain.Project{
-		ID:              newID("proj"),
-		PropertyID:      workRequest.PropertyID,
-		WorkRequestID:   workRequest.ID,
-		ContractorOrgID: strings.TrimSpace(input.OrganizationID),
-		Title:           title,
-		Status:          domain.ProjectStatusDraft,
-		CreatedAt:       time.Now().UTC(),
-	}
-
-	_, err = tx.ExecContext(ctx, `
-		insert into projects (id, property_id, work_request_id, contractor_org_id, title, status, created_at)
-		values ($1,$2,$3,$4,$5,$6,$7)
-	`, project.ID, project.PropertyID, project.WorkRequestID, project.ContractorOrgID, project.Title, string(project.Status), project.CreatedAt)
-	if err != nil {
-		return domain.Project{}, err
-	}
-
-	_, err = tx.ExecContext(ctx, `
-		update work_requests
-		set status = $2
-		where id = $1
-	`, workRequest.ID, string(domain.WorkRequestStatusConverted))
-	if err != nil {
-		return domain.Project{}, err
-	}
-
-	_, err = tx.ExecContext(ctx, `
-		insert into property_assignments (property_id, organization_id, relationship_type, created_at)
-		values ($1,$2,$3,$4)
-		on conflict (property_id, organization_id) do update set relationship_type = excluded.relationship_type
-	`, project.PropertyID, project.ContractorOrgID, "service_provider", time.Now().UTC())
-	if err != nil {
-		return domain.Project{}, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return domain.Project{}, err
-	}
-	return project, nil
 }
 
 func (s *PostgresStore) ListProjectsForHomeowner(ctx context.Context, homeownerUserID string) ([]domain.ProjectWorkspaceItem, error) {
@@ -568,14 +574,34 @@ func (s *PostgresStore) GetProjectDetailForHomeowner(ctx context.Context, homeow
 	if err != nil {
 		return domain.ProjectDetail{}, err
 	}
+	completionClaims, err := s.ListCompletionClaimsForProject(ctx, item.Project.ID)
+	if err != nil {
+		return domain.ProjectDetail{}, err
+	}
+	workUpdates, err := s.ListProjectWorkUpdates(ctx, item.Project.ID)
+	if err != nil {
+		return domain.ProjectDetail{}, err
+	}
+	changeOrders, err := s.ListChangeOrdersForProject(ctx, item.Project.ID)
+	if err != nil {
+		return domain.ProjectDetail{}, err
+	}
+	warranties, err := s.ListProjectWarranties(ctx, item.Project.ID)
+	if err != nil {
+		return domain.ProjectDetail{}, err
+	}
 	return domain.ProjectDetail{
-		ViewerRole:   "homeowner",
-		Item:         item,
-		Estimates:    estimates,
-		Appointments: appointments,
-		Invoices:     invoices,
-		Messages:     messages,
-		Timeline:     buildSyntheticTimeline(item, estimates, appointments, invoices, messages),
+		ViewerRole:       "homeowner",
+		Item:             item,
+		Estimates:        estimates,
+		Appointments:     appointments,
+		Invoices:         invoices,
+		Messages:         messages,
+		CompletionClaims: completionClaims,
+		WorkUpdates:      workUpdates,
+		ChangeOrders:     changeOrders,
+		Warranties:       warranties,
+		Timeline:         buildSyntheticTimeline(item, estimates, appointments, invoices, messages, completionClaims, workUpdates, changeOrders, warranties),
 	}, nil
 }
 
@@ -614,14 +640,34 @@ func (s *PostgresStore) GetProjectDetailForContractor(ctx context.Context, contr
 	if err != nil {
 		return domain.ProjectDetail{}, err
 	}
+	completionClaims, err := s.ListCompletionClaimsForProject(ctx, item.Project.ID)
+	if err != nil {
+		return domain.ProjectDetail{}, err
+	}
+	workUpdates, err := s.ListProjectWorkUpdates(ctx, item.Project.ID)
+	if err != nil {
+		return domain.ProjectDetail{}, err
+	}
+	changeOrders, err := s.ListChangeOrdersForProject(ctx, item.Project.ID)
+	if err != nil {
+		return domain.ProjectDetail{}, err
+	}
+	warranties, err := s.ListProjectWarranties(ctx, item.Project.ID)
+	if err != nil {
+		return domain.ProjectDetail{}, err
+	}
 	return domain.ProjectDetail{
-		ViewerRole:   "contractor",
-		Item:         item,
-		Estimates:    estimates,
-		Appointments: appointments,
-		Invoices:     invoices,
-		Messages:     messages,
-		Timeline:     buildSyntheticTimeline(item, estimates, appointments, invoices, messages),
+		ViewerRole:       "contractor",
+		Item:             item,
+		Estimates:        estimates,
+		Appointments:     appointments,
+		Invoices:         invoices,
+		Messages:         messages,
+		CompletionClaims: completionClaims,
+		WorkUpdates:      workUpdates,
+		ChangeOrders:     changeOrders,
+		Warranties:       warranties,
+		Timeline:         buildSyntheticTimeline(item, estimates, appointments, invoices, messages, completionClaims, workUpdates, changeOrders, warranties),
 	}, nil
 }
 
@@ -779,6 +825,7 @@ func (s *PostgresStore) CreateAppointment(ctx context.Context, input CreateAppoi
 		return domain.Appointment{}, ErrForbidden
 	}
 
+	now := time.Now().UTC()
 	appointment := domain.Appointment{
 		ID:              newID("apt"),
 		ProjectID:       projectID,
@@ -787,14 +834,15 @@ func (s *PostgresStore) CreateAppointment(ctx context.Context, input CreateAppoi
 		Notes:           strings.TrimSpace(input.Notes),
 		StartsAt:        input.StartsAt.UTC(),
 		EndsAt:          input.EndsAt.UTC(),
-		Status:          domain.AppointmentStatusScheduled,
-		CreatedAt:       time.Now().UTC(),
+		Status:          domain.AppointmentStatusProposed,
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		insert into appointments (id, project_id, contractor_org_id, title, notes, starts_at, ends_at, status, created_at)
-		values ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-	`, appointment.ID, appointment.ProjectID, appointment.ContractorOrgID, appointment.Title, appointment.Notes, appointment.StartsAt, appointment.EndsAt, string(appointment.Status), appointment.CreatedAt); err != nil {
+		insert into appointments (id, project_id, contractor_org_id, title, notes, starts_at, ends_at, status, created_at, updated_at)
+		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+	`, appointment.ID, appointment.ProjectID, appointment.ContractorOrgID, appointment.Title, appointment.Notes, appointment.StartsAt, appointment.EndsAt, string(appointment.Status), appointment.CreatedAt, appointment.UpdatedAt); err != nil {
 		return domain.Appointment{}, err
 	}
 
@@ -806,7 +854,7 @@ func (s *PostgresStore) CreateAppointment(ctx context.Context, input CreateAppoi
 
 func (s *PostgresStore) ListAppointmentsForProject(ctx context.Context, projectID string) ([]domain.Appointment, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		select id, project_id, contractor_org_id, title, notes, starts_at, ends_at, status, created_at
+		select id, project_id, contractor_org_id, title, notes, starts_at, ends_at, status, decision_note, cancellation_note, created_at, updated_at, decided_at, cancelled_at
 		from appointments
 		where project_id = $1
 		order by starts_at asc, created_at asc
@@ -828,11 +876,13 @@ func (s *PostgresStore) ListAppointmentsForProject(ctx context.Context, projectI
 }
 
 func (s *PostgresStore) CreateInvoice(ctx context.Context, input CreateInvoiceInput) (domain.Invoice, error) {
+	allocations, ok := normalizeInvoiceAllocations(input.Allocations, input.AmountCents)
 	if strings.TrimSpace(input.ContractorUserID) == "" ||
 		strings.TrimSpace(input.ProjectID) == "" ||
 		strings.TrimSpace(input.Summary) == "" ||
 		input.AmountCents <= 0 ||
-		input.DueAt.IsZero() {
+		input.DueAt.IsZero() ||
+		!ok {
 		return domain.Invoice{}, ErrInvalidInput
 	}
 
@@ -848,6 +898,7 @@ func (s *PostgresStore) CreateInvoice(ctx context.Context, input CreateInvoiceIn
 		select id, contractor_org_id
 		from projects
 		where id = $1
+		for update
 	`, strings.TrimSpace(input.ProjectID)).Scan(&projectID, &contractorOrgID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.Invoice{}, ErrProjectNotFound
@@ -868,10 +919,19 @@ func (s *PostgresStore) CreateInvoice(ctx context.Context, input CreateInvoiceIn
 	if !membershipExists {
 		return domain.Invoice{}, ErrForbidden
 	}
+	resolvedAllocations, err := resolveInvoiceAllocationsPostgres(ctx, tx, projectID, allocations)
+	if err != nil {
+		return domain.Invoice{}, err
+	}
 
 	now := time.Now().UTC()
+	invoiceID := newID("inv")
+	for index := range resolvedAllocations {
+		resolvedAllocations[index].ID = newID("ial")
+		resolvedAllocations[index].InvoiceID = invoiceID
+	}
 	invoice := domain.Invoice{
-		ID:                     newID("inv"),
+		ID:                     invoiceID,
 		ProjectID:              projectID,
 		ContractorOrgID:        contractorOrgID.String,
 		Summary:                strings.TrimSpace(input.Summary),
@@ -881,6 +941,7 @@ func (s *PostgresStore) CreateInvoice(ctx context.Context, input CreateInvoiceIn
 		OutstandingAmountCents: input.AmountCents,
 		Status:                 domain.InvoiceStatusSent,
 		DueAt:                  input.DueAt.UTC(),
+		Allocations:            resolvedAllocations,
 		Payments:               []domain.Payment{},
 		CreatedAt:              now,
 		UpdatedAt:              now,
@@ -894,6 +955,14 @@ func (s *PostgresStore) CreateInvoice(ctx context.Context, input CreateInvoiceIn
 	`, invoice.ID, invoice.ProjectID, invoice.ContractorOrgID, invoice.Summary, invoice.Notes, invoice.AmountCents, invoice.AmountPaidCents, invoice.OutstandingAmountCents, string(invoice.Status), invoice.DueAt, invoice.CreatedAt, invoice.UpdatedAt, invoice.IssuedAt, invoice.PaidAt); err != nil {
 		return domain.Invoice{}, err
 	}
+	for _, allocation := range invoice.Allocations {
+		if _, err := tx.ExecContext(ctx, `
+			insert into invoice_allocations (id, invoice_id, source_type, source_id, source_label, amount_cents)
+			values ($1,$2,$3,$4,$5,$6)
+		`, allocation.ID, allocation.InvoiceID, string(allocation.SourceType), allocation.SourceID, allocation.SourceLabel, allocation.AmountCents); err != nil {
+			return domain.Invoice{}, err
+		}
+	}
 
 	if err := tx.Commit(); err != nil {
 		return domain.Invoice{}, err
@@ -901,11 +970,76 @@ func (s *PostgresStore) CreateInvoice(ctx context.Context, input CreateInvoiceIn
 	return invoice, nil
 }
 
+func resolveInvoiceAllocationsPostgres(ctx context.Context, tx *sql.Tx, projectID string, inputs []InvoiceAllocationInput) ([]domain.InvoiceAllocation, error) {
+	var approvedScope int64
+	if err := tx.QueryRowContext(ctx, `
+		select
+			coalesce((select sum(total_amount_cents) from estimates where project_id=$1 and status=$2), 0) +
+			coalesce((select sum(total_delta_cents) from change_orders where project_id=$1 and status=$3), 0)
+	`, projectID, string(domain.EstimateStatusApproved), string(domain.ChangeOrderStatusApproved)).Scan(&approvedScope); err != nil {
+		return nil, err
+	}
+	var alreadyInvoiced int64
+	if err := tx.QueryRowContext(ctx, `select coalesce(sum(amount_cents), 0) from invoices where project_id=$1`, projectID).Scan(&alreadyInvoiced); err != nil {
+		return nil, err
+	}
+	var requested int64
+	for _, input := range inputs {
+		requested += input.AmountCents
+	}
+	if approvedScope <= 0 || requested > approvedScope-alreadyInvoiced {
+		return nil, ErrInvoiceScopeUnavailable
+	}
+	resolved := make([]domain.InvoiceAllocation, 0, len(inputs))
+	for _, input := range inputs {
+		var label string
+		var approvedAmount int64
+		var err error
+		switch input.SourceType {
+		case domain.InvoiceScopeEstimate:
+			err = tx.QueryRowContext(ctx, `
+				select summary, total_amount_cents from estimates
+				where id=$1 and project_id=$2 and status=$3
+			`, input.SourceID, projectID, string(domain.EstimateStatusApproved)).Scan(&label, &approvedAmount)
+		case domain.InvoiceScopeChangeOrder:
+			err = tx.QueryRowContext(ctx, `
+				select summary, total_delta_cents from change_orders
+				where id=$1 and project_id=$2 and status=$3
+			`, input.SourceID, projectID, string(domain.ChangeOrderStatusApproved)).Scan(&label, &approvedAmount)
+		default:
+			return nil, ErrInvalidInput
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrInvoiceScopeUnavailable
+		}
+		if err != nil {
+			return nil, err
+		}
+		var alreadyAllocated int64
+		if err := tx.QueryRowContext(ctx, `
+			select coalesce(sum(ia.amount_cents), 0)
+			from invoice_allocations ia
+			join invoices i on i.id=ia.invoice_id
+			where i.project_id=$1 and ia.source_type=$2 and ia.source_id=$3
+		`, projectID, string(input.SourceType), input.SourceID).Scan(&alreadyAllocated); err != nil {
+			return nil, err
+		}
+		if approvedAmount <= 0 || input.AmountCents > approvedAmount-alreadyAllocated {
+			return nil, ErrInvoiceScopeUnavailable
+		}
+		resolved = append(resolved, domain.InvoiceAllocation{
+			SourceType: input.SourceType, SourceID: input.SourceID, SourceLabel: label, AmountCents: input.AmountCents,
+		})
+	}
+	return resolved, nil
+}
+
 func (s *PostgresStore) RecordInvoicePayment(ctx context.Context, input RecordInvoicePaymentInput) (domain.Invoice, error) {
+	method, reference, note, validDetails := normalizeManualPaymentDetails(input.Method, input.Reference, input.Note)
 	if strings.TrimSpace(input.HomeownerUserID) == "" ||
 		strings.TrimSpace(input.ProjectID) == "" ||
 		strings.TrimSpace(input.InvoiceID) == "" ||
-		input.AmountCents <= 0 {
+		input.AmountCents <= 0 || !validDetails {
 		return domain.Invoice{}, ErrInvalidInput
 	}
 
@@ -954,20 +1088,46 @@ func (s *PostgresStore) RecordInvoicePayment(ctx context.Context, input RecordIn
 	}
 
 	now := time.Now().UTC()
+	var pendingAttemptID string
+	var checkoutExpiresAt sql.NullTime
+	err = tx.QueryRowContext(ctx, `
+		select id, checkout_expires_at
+		from invoice_payment_attempts
+		where invoice_id = $1 and status = $2
+		for update
+	`, strings.TrimSpace(input.InvoiceID), string(domain.PaymentAttemptPending)).Scan(&pendingAttemptID, &checkoutExpiresAt)
+	if err == nil {
+		if checkoutExpiresAt.Valid && !checkoutExpiresAt.Time.After(now) {
+			if _, err := tx.ExecContext(ctx, `
+				update invoice_payment_attempts
+				set status = $2, updated_at = $3
+				where id = $1 and status = $4
+			`, pendingAttemptID, string(domain.PaymentAttemptCanceled), now, string(domain.PaymentAttemptPending)); err != nil {
+				return domain.Invoice{}, err
+			}
+		} else {
+			return domain.Invoice{}, ErrPaymentCheckoutInProgress
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return domain.Invoice{}, err
+	}
 	payment := domain.Payment{
 		ID:          newID("pay"),
 		InvoiceID:   strings.TrimSpace(input.InvoiceID),
 		PayerUserID: strings.TrimSpace(input.HomeownerUserID),
 		AmountCents: input.AmountCents,
-		Note:        strings.TrimSpace(input.Note),
+		Source:      "manual",
+		Method:      method,
+		Reference:   reference,
+		Note:        note,
 		PaidAt:      now,
 		CreatedAt:   now,
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		insert into invoice_payments (id, invoice_id, payer_user_id, amount_cents, note, paid_at, created_at)
-		values ($1,$2,$3,$4,$5,$6,$7)
-	`, payment.ID, payment.InvoiceID, payment.PayerUserID, payment.AmountCents, payment.Note, payment.PaidAt, payment.CreatedAt); err != nil {
+		insert into invoice_payments (id, invoice_id, payer_user_id, amount_cents, source, method, reference, note, paid_at, created_at)
+		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+	`, payment.ID, payment.InvoiceID, payment.PayerUserID, payment.AmountCents, payment.Source, payment.Method, payment.Reference, payment.Note, payment.PaidAt, payment.CreatedAt); err != nil {
 		return domain.Invoice{}, err
 	}
 
@@ -1194,7 +1354,7 @@ func scanWorkRequest(scanner interface{ Scan(...any) error }) (domain.WorkReques
 }
 
 func scanWorkRequestRow(scanner interface{ Scan(...any) error }, workRequest *domain.WorkRequest) error {
-	var status string
+	var status, visibility string
 	if err := scanner.Scan(
 		&workRequest.ID,
 		&workRequest.PropertyID,
@@ -1206,50 +1366,21 @@ func scanWorkRequestRow(scanner interface{ Scan(...any) error }, workRequest *do
 		&workRequest.Description,
 		&workRequest.PreferredTiming,
 		&status,
+		&visibility,
 		&workRequest.CreatedAt,
 	); err != nil {
 		return err
 	}
 	workRequest.Status = domain.WorkRequestStatus(status)
+	workRequest.Visibility = domain.WorkRequestVisibility(visibility)
 	return nil
-}
-
-func scanInboxItem(scanner interface{ Scan(...any) error }) (domain.WorkRequest, domain.Property, error) {
-	workRequest := domain.WorkRequest{Attachments: []domain.Attachment{}}
-	var property domain.Property
-	var status string
-	err := scanner.Scan(
-		&workRequest.ID,
-		&workRequest.PropertyID,
-		&workRequest.RequestedByUserID,
-		&workRequest.Title,
-		&workRequest.Category,
-		&workRequest.Area,
-		&workRequest.Urgency,
-		&workRequest.Description,
-		&workRequest.PreferredTiming,
-		&status,
-		&workRequest.CreatedAt,
-		&property.ID,
-		&property.HomeownerUserID,
-		&property.Label,
-		&property.AddressLine1,
-		&property.AddressLine2,
-		&property.City,
-		&property.Region,
-		&property.PostalCode,
-		&property.CountryCode,
-		&property.CreatedAt,
-	)
-	workRequest.Status = domain.WorkRequestStatus(status)
-	return workRequest, property, err
 }
 
 const projectWorkspaceSelect = `
 	select
-		pr.id, pr.property_id, pr.work_request_id, pr.contractor_org_id, pr.title, pr.status, pr.created_at,
+		pr.id, pr.property_id, pr.work_request_id, pr.contractor_org_id, pr.title, pr.status, pr.created_at, pr.started_at,
 		p.id, p.homeowner_user_id, p.label, p.address_line_1, p.address_line_2, p.city, p.region, p.postal_code, p.country_code, p.created_at,
-		wr.id, wr.property_id, wr.requested_by_user_id, wr.title, wr.category, wr.area, wr.urgency, wr.description, wr.preferred_timing, wr.status, wr.created_at
+		wr.id, wr.property_id, wr.requested_by_user_id, wr.title, wr.category, wr.area, wr.urgency, wr.description, wr.preferred_timing, wr.status, wr.visibility, wr.created_at
 	from projects pr
 	join properties p on p.id = pr.property_id
 	left join work_requests wr on wr.id = pr.work_request_id
@@ -1259,6 +1390,7 @@ func scanProjectWorkspaceItem(scanner interface{ Scan(...any) error }) (domain.P
 	var item domain.ProjectWorkspaceItem
 	var projectStatus string
 	var requestStatus sql.NullString
+	var requestVisibility sql.NullString
 	var requestID sql.NullString
 	var requestPropertyID sql.NullString
 	var requestUserID sql.NullString
@@ -1278,6 +1410,7 @@ func scanProjectWorkspaceItem(scanner interface{ Scan(...any) error }) (domain.P
 		&item.Project.Title,
 		&projectStatus,
 		&item.Project.CreatedAt,
+		&item.Project.StartedAt,
 		&item.Property.ID,
 		&item.Property.HomeownerUserID,
 		&item.Property.Label,
@@ -1298,6 +1431,7 @@ func scanProjectWorkspaceItem(scanner interface{ Scan(...any) error }) (domain.P
 		&requestDescription,
 		&requestPreferredTiming,
 		&requestStatus,
+		&requestVisibility,
 		&requestCreatedAt,
 	)
 	if err != nil {
@@ -1317,6 +1451,7 @@ func scanProjectWorkspaceItem(scanner interface{ Scan(...any) error }) (domain.P
 			Description:       requestDescription.String,
 			PreferredTiming:   requestPreferredTiming.String,
 			Status:            domain.WorkRequestStatus(requestStatus.String),
+			Visibility:        domain.WorkRequestVisibility(requestVisibility.String),
 			Attachments:       []domain.Attachment{},
 			CreatedAt:         requestCreatedAt.Time,
 		}
@@ -1436,6 +1571,11 @@ func (s *PostgresStore) listInvoicesForProjectUsing(ctx context.Context, db sqlQ
 	}
 
 	for idx := range invoices {
+		allocations, err := listInvoiceAllocationsUsing(ctx, db, invoices[idx].ID)
+		if err != nil {
+			return nil, err
+		}
+		invoices[idx].Allocations = allocations
 		payments, err := listInvoicePaymentsUsing(ctx, db, invoices[idx].ID)
 		if err != nil {
 			return nil, err
@@ -1461,6 +1601,11 @@ func (s *PostgresStore) getInvoiceByIDUsing(ctx context.Context, db sqlQuerier, 
 		return domain.Invoice{}, err
 	}
 
+	allocations, err := listInvoiceAllocationsUsing(ctx, db, invoice.ID)
+	if err != nil {
+		return domain.Invoice{}, err
+	}
+	invoice.Allocations = allocations
 	payments, err := listInvoicePaymentsUsing(ctx, db, invoice.ID)
 	if err != nil {
 		return domain.Invoice{}, err
@@ -1470,9 +1615,33 @@ func (s *PostgresStore) getInvoiceByIDUsing(ctx context.Context, db sqlQuerier, 
 	return invoice, nil
 }
 
+func listInvoiceAllocationsUsing(ctx context.Context, db sqlQuerier, invoiceID string) ([]domain.InvoiceAllocation, error) {
+	rows, err := db.QueryContext(ctx, `
+		select id, invoice_id, source_type, source_id, source_label, amount_cents
+		from invoice_allocations
+		where invoice_id = $1
+		order by id asc
+	`, strings.TrimSpace(invoiceID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	allocations := make([]domain.InvoiceAllocation, 0)
+	for rows.Next() {
+		var allocation domain.InvoiceAllocation
+		var sourceType string
+		if err := rows.Scan(&allocation.ID, &allocation.InvoiceID, &sourceType, &allocation.SourceID, &allocation.SourceLabel, &allocation.AmountCents); err != nil {
+			return nil, err
+		}
+		allocation.SourceType = domain.InvoiceScopeSourceType(sourceType)
+		allocations = append(allocations, allocation)
+	}
+	return allocations, rows.Err()
+}
+
 func listInvoicePaymentsUsing(ctx context.Context, db sqlQuerier, invoiceID string) ([]domain.Payment, error) {
 	rows, err := db.QueryContext(ctx, `
-		select id, invoice_id, payer_user_id, amount_cents, note, paid_at, created_at
+		select id, invoice_id, payer_user_id, amount_cents, source, method, reference, provider_payment_id, note, paid_at, created_at
 		from invoice_payments
 		where invoice_id = $1
 		order by paid_at desc, created_at desc
@@ -1485,8 +1654,12 @@ func listInvoicePaymentsUsing(ctx context.Context, db sqlQuerier, invoiceID stri
 	payments := make([]domain.Payment, 0)
 	for rows.Next() {
 		var payment domain.Payment
-		if err := rows.Scan(&payment.ID, &payment.InvoiceID, &payment.PayerUserID, &payment.AmountCents, &payment.Note, &payment.PaidAt, &payment.CreatedAt); err != nil {
+		var providerPaymentID sql.NullString
+		if err := rows.Scan(&payment.ID, &payment.InvoiceID, &payment.PayerUserID, &payment.AmountCents, &payment.Source, &payment.Method, &payment.Reference, &providerPaymentID, &payment.Note, &payment.PaidAt, &payment.CreatedAt); err != nil {
 			return nil, err
+		}
+		if providerPaymentID.Valid {
+			payment.ProviderPaymentID = providerPaymentID.String
 		}
 		payments = append(payments, payment)
 	}
@@ -1495,7 +1668,7 @@ func listInvoicePaymentsUsing(ctx context.Context, db sqlQuerier, invoiceID stri
 
 func (s *PostgresStore) listMessagesForProjectUsing(ctx context.Context, db sqlQuerier, projectID string, includeInternal bool) ([]domain.ProjectMessage, error) {
 	query := `
-		select id, project_id, author_user_id, author_role, visibility, body, created_at
+		select id, project_id, author_user_id, author_label, author_role, visibility, body, created_at
 		from project_messages
 		where project_id = $1
 	`
@@ -1559,6 +1732,8 @@ func scanEstimate(scanner interface{ Scan(...any) error }) (domain.Estimate, err
 func scanAppointment(scanner interface{ Scan(...any) error }) (domain.Appointment, error) {
 	var appointment domain.Appointment
 	var status string
+	var decidedAt sql.NullTime
+	var cancelledAt sql.NullTime
 	if err := scanner.Scan(
 		&appointment.ID,
 		&appointment.ProjectID,
@@ -1568,12 +1743,23 @@ func scanAppointment(scanner interface{ Scan(...any) error }) (domain.Appointmen
 		&appointment.StartsAt,
 		&appointment.EndsAt,
 		&status,
+		&appointment.DecisionNote,
+		&appointment.CancellationNote,
 		&appointment.CreatedAt,
+		&appointment.UpdatedAt,
+		&decidedAt,
+		&cancelledAt,
 	); err != nil {
 		return domain.Appointment{}, err
 	}
 
 	appointment.Status = domain.AppointmentStatus(status)
+	if decidedAt.Valid {
+		appointment.DecidedAt = &decidedAt.Time
+	}
+	if cancelledAt.Valid {
+		appointment.CancelledAt = &cancelledAt.Time
+	}
 	return appointment, nil
 }
 
@@ -1609,12 +1795,14 @@ func scanInvoice(scanner interface{ Scan(...any) error }) (domain.Invoice, error
 
 func scanProjectMessage(scanner interface{ Scan(...any) error }) (domain.ProjectMessage, error) {
 	var message domain.ProjectMessage
+	var authorUserID sql.NullString
 	var role string
 	var visibility string
 	if err := scanner.Scan(
 		&message.ID,
 		&message.ProjectID,
-		&message.AuthorUserID,
+		&authorUserID,
+		&message.AuthorLabel,
 		&role,
 		&visibility,
 		&message.Body,
@@ -1623,6 +1811,7 @@ func scanProjectMessage(scanner interface{ Scan(...any) error }) (domain.Project
 		return domain.ProjectMessage{}, err
 	}
 
+	message.AuthorUserID = authorUserID.String
 	message.AuthorRole = domain.Role(role)
 	message.Visibility = domain.MessageVisibility(visibility)
 	return message, nil

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/domain"
@@ -39,77 +40,92 @@ func (s *Server) handleUploadWorkRequestAttachment(w http.ResponseWriter, r *htt
 		return
 	}
 
+	upload, ok := s.receiveAttachment(w, r)
+	if !ok {
+		return
+	}
+	attachment, err := s.store.CreateWorkRequestAttachment(r.Context(), store.CreateWorkRequestAttachmentInput{
+		HomeownerUserID: homeownerID,
+		WorkRequestID:   workRequestID,
+		StorageKey:      upload.StorageKey,
+		FileName:        upload.FileName,
+		ContentType:     upload.ContentType,
+		SizeBytes:       upload.SizeBytes,
+		SHA256:          upload.SHA256,
+	})
+	if err != nil {
+		_ = s.files.Delete(r.Context(), upload.StorageKey)
+		writeAttachmentStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, attachmentPayload(attachment, homeownerID, workRequestID))
+}
+
+type receivedAttachment struct {
+	StorageKey  string
+	FileName    string
+	ContentType string
+	SizeBytes   int64
+	SHA256      string
+}
+
+func (s *Server) receiveAttachment(w http.ResponseWriter, r *http.Request) (receivedAttachment, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAttachmentBytes+(1<<20))
 	if err := r.ParseMultipartForm(maxAttachmentBytes); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeError(w, http.StatusRequestEntityTooLarge, "file_too_large", "files must be 10 MB or smaller")
-			return
+			return receivedAttachment{}, false
 		}
 		writeError(w, http.StatusBadRequest, "invalid_upload", "send one file using the file field")
-		return
+		return receivedAttachment{}, false
 	}
 	if r.MultipartForm != nil {
 		defer r.MultipartForm.RemoveAll()
 	}
-
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "file_required", "choose a photo or PDF to upload")
-		return
+		return receivedAttachment{}, false
 	}
 	defer file.Close()
-
 	data, err := io.ReadAll(io.LimitReader(file, maxAttachmentBytes+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "upload_failed", "unable to read the uploaded file")
-		return
+		return receivedAttachment{}, false
 	}
 	if len(data) == 0 {
 		writeError(w, http.StatusBadRequest, "empty_file", "the selected file is empty")
-		return
+		return receivedAttachment{}, false
 	}
 	if len(data) > maxAttachmentBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, "file_too_large", "files must be 10 MB or smaller")
-		return
+		return receivedAttachment{}, false
 	}
-
 	contentType, ok := allowedAttachmentType(data, header.Header.Get("Content-Type"))
 	if !ok {
 		writeError(w, http.StatusUnsupportedMediaType, "unsupported_file", "supported files are JPEG, PNG, WebP, HEIC, and PDF")
-		return
+		return receivedAttachment{}, false
 	}
 	fileName := safeFileName(header.Filename)
 	if fileName == "" {
 		writeError(w, http.StatusBadRequest, "invalid_file_name", "the uploaded file name is invalid")
-		return
+		return receivedAttachment{}, false
 	}
 	storageKey, err := newStorageKey()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "upload_failed", "unable to allocate file storage")
-		return
+		return receivedAttachment{}, false
 	}
 	if err := s.files.Save(r.Context(), storageKey, data); err != nil {
 		writeError(w, http.StatusInternalServerError, "upload_failed", "unable to persist the uploaded file")
-		return
+		return receivedAttachment{}, false
 	}
-
 	digest := sha256.Sum256(data)
-	attachment, err := s.store.CreateWorkRequestAttachment(r.Context(), store.CreateWorkRequestAttachmentInput{
-		HomeownerUserID: homeownerID,
-		WorkRequestID:   workRequestID,
-		StorageKey:      storageKey,
-		FileName:        fileName,
-		ContentType:     contentType,
-		SizeBytes:       int64(len(data)),
-		SHA256:          hex.EncodeToString(digest[:]),
-	})
-	if err != nil {
-		_ = s.files.Delete(r.Context(), storageKey)
-		writeAttachmentStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, attachmentPayload(attachment, homeownerID, workRequestID))
+	return receivedAttachment{
+		StorageKey: storageKey, FileName: fileName, ContentType: contentType,
+		SizeBytes: int64(len(data)), SHA256: hex.EncodeToString(digest[:]),
+	}, true
 }
 
 func (s *Server) handleListWorkRequestAttachments(w http.ResponseWriter, r *http.Request) {
@@ -167,6 +183,142 @@ func (s *Server) handleDownloadContractorWorkRequestAttachment(w http.ResponseWr
 	s.serveAttachment(w, r, attachment)
 }
 
+func (s *Server) handleUploadCompletionClaimAttachment(w http.ResponseWriter, r *http.Request) {
+	contractorID, projectID, claimID, ok := completionAttachmentPathValues(w, r, "contractorID")
+	if !ok {
+		return
+	}
+	upload, ok := s.receiveAttachment(w, r)
+	if !ok {
+		return
+	}
+	attachment, err := s.store.CreateCompletionClaimAttachment(r.Context(), store.CreateCompletionClaimAttachmentInput{
+		ContractorUserID: contractorID,
+		ProjectID:        projectID,
+		ClaimID:          claimID,
+		StorageKey:       upload.StorageKey,
+		FileName:         upload.FileName,
+		ContentType:      upload.ContentType,
+		SizeBytes:        upload.SizeBytes,
+		SHA256:           upload.SHA256,
+	})
+	if err != nil {
+		_ = s.files.Delete(r.Context(), upload.StorageKey)
+		writeCompletionAttachmentStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, attachment)
+}
+
+func (s *Server) handleDownloadHomeownerCompletionClaimAttachment(w http.ResponseWriter, r *http.Request) {
+	homeownerID, projectID, claimID, ok := completionAttachmentPathValues(w, r, "homeownerID")
+	if !ok {
+		return
+	}
+	attachmentID, ok := requirePathValue(w, r, "attachmentID")
+	if !ok {
+		return
+	}
+	attachment, err := s.store.GetCompletionClaimAttachmentForHomeowner(r.Context(), homeownerID, projectID, claimID, attachmentID)
+	if err != nil {
+		writeCompletionAttachmentStoreError(w, err)
+		return
+	}
+	s.serveAttachment(w, r, attachment)
+}
+
+func (s *Server) handleDownloadContractorCompletionClaimAttachment(w http.ResponseWriter, r *http.Request) {
+	contractorID, projectID, claimID, ok := completionAttachmentPathValues(w, r, "contractorID")
+	if !ok {
+		return
+	}
+	attachmentID, ok := requirePathValue(w, r, "attachmentID")
+	if !ok {
+		return
+	}
+	attachment, err := s.store.GetCompletionClaimAttachmentForContractor(r.Context(), contractorID, projectID, claimID, attachmentID)
+	if err != nil {
+		writeCompletionAttachmentStoreError(w, err)
+		return
+	}
+	s.serveAttachment(w, r, attachment)
+}
+
+func (s *Server) handleUploadGuestCompletionClaimAttachment(w http.ResponseWriter, r *http.Request) {
+	token, tokenHash, ok := inviteTokenPath(w, r)
+	if !ok {
+		return
+	}
+	claimID, ok := requirePathValue(w, r, "claimID")
+	if !ok {
+		return
+	}
+	upload, ok := s.receiveAttachment(w, r)
+	if !ok {
+		return
+	}
+	attachment, err := s.store.CreateGuestCompletionClaimAttachment(r.Context(), store.CreateGuestCompletionClaimAttachmentInput{
+		TokenHash: tokenHash, ClaimID: claimID, StorageKey: upload.StorageKey, FileName: upload.FileName,
+		ContentType: upload.ContentType, SizeBytes: upload.SizeBytes, SHA256: upload.SHA256, Now: time.Now().UTC(),
+	})
+	if err != nil {
+		_ = s.files.Delete(r.Context(), upload.StorageKey)
+		if errors.Is(err, store.ErrInviteNotFound) || errors.Is(err, store.ErrInviteExpired) || errors.Is(err, store.ErrInviteRevoked) {
+			writeInviteStoreError(w, err)
+		} else {
+			writeCompletionAttachmentStoreError(w, err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, guestCompletionAttachmentPayload(attachment, token, claimID))
+}
+
+func (s *Server) handleDownloadGuestCompletionClaimAttachment(w http.ResponseWriter, r *http.Request) {
+	_, tokenHash, ok := inviteTokenPath(w, r)
+	if !ok {
+		return
+	}
+	claimID, ok := requirePathValue(w, r, "claimID")
+	if !ok {
+		return
+	}
+	attachmentID, ok := requirePathValue(w, r, "attachmentID")
+	if !ok {
+		return
+	}
+	attachment, err := s.store.GetCompletionClaimAttachmentForInvite(r.Context(), tokenHash, claimID, attachmentID, time.Now().UTC())
+	if err != nil {
+		if errors.Is(err, store.ErrInviteNotFound) || errors.Is(err, store.ErrInviteExpired) || errors.Is(err, store.ErrInviteRevoked) {
+			writeInviteStoreError(w, err)
+		} else {
+			writeCompletionAttachmentStoreError(w, err)
+		}
+		return
+	}
+	s.serveAttachment(w, r, attachment)
+}
+
+func guestCompletionAttachmentPayload(attachment domain.Attachment, token string, claimID string) map[string]any {
+	return map[string]any{
+		"id": attachment.ID, "file_name": attachment.FileName, "content_type": attachment.ContentType,
+		"size_bytes": attachment.SizeBytes, "sha256": attachment.SHA256, "created_at": attachment.CreatedAt,
+		"content_path": "/api/v1/invites/" + token + "/completion-claims/" + claimID + "/attachments/" + attachment.ID,
+	}
+}
+
+func completionAttachmentPathValues(w http.ResponseWriter, r *http.Request, actorPathKey string) (string, string, string, bool) {
+	actorID, ok := requirePathValue(w, r, actorPathKey)
+	if !ok {
+		return "", "", "", false
+	}
+	projectID, ok := requirePathValue(w, r, "projectID")
+	if !ok {
+		return "", "", "", false
+	}
+	claimID, ok := requirePathValue(w, r, "claimID")
+	return actorID, projectID, claimID, ok
+}
+
 func (s *Server) serveAttachment(w http.ResponseWriter, r *http.Request, attachment domain.Attachment) {
 	data, err := s.files.Read(r.Context(), attachment.StorageKey)
 	if errors.Is(err, filestore.ErrNotFound) {
@@ -216,6 +368,21 @@ func writeAttachmentStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "work_request_not_found", "repair request not found")
 	case errors.Is(err, store.ErrAttachmentNotFound):
 		writeError(w, http.StatusNotFound, "attachment_not_found", "attachment not found")
+	case errors.Is(err, store.ErrInvalidInput):
+		writeError(w, http.StatusBadRequest, "invalid_attachment", "attachment metadata is invalid")
+	default:
+		writeError(w, http.StatusInternalServerError, "attachment_failed", "unable to complete the attachment request")
+	}
+}
+
+func writeCompletionAttachmentStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrProjectNotFound), errors.Is(err, store.ErrCompletionClaimNotFound), errors.Is(err, store.ErrAttachmentNotFound):
+		writeError(w, http.StatusNotFound, "completion_attachment_not_found", "completion evidence was not found")
+	case errors.Is(err, store.ErrCompletionClaimUnavailable):
+		writeError(w, http.StatusConflict, "completion_claim_unavailable", "evidence cannot be changed after the handoff is decided")
+	case errors.Is(err, store.ErrAttachmentLimit):
+		writeError(w, http.StatusConflict, "attachment_limit", "a completion handoff can contain up to five files")
 	case errors.Is(err, store.ErrInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_attachment", "attachment metadata is invalid")
 	default:

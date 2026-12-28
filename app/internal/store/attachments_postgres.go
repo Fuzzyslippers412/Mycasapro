@@ -121,17 +121,13 @@ func (s *PostgresStore) GetWorkRequestAttachmentForContractor(ctx context.Contex
 		       a.content_type, a.size_bytes, a.sha256, a.storage_key, a.created_at
 		from attachments a
 		join work_requests wr on wr.id = a.work_request_id
-		where a.id = $1 and wr.id = $2 and (
-			wr.status not in ($3, $4)
-			or exists (
-				select 1
-				from projects pr
-				join organization_members om on om.organization_id = pr.contractor_org_id
-				where pr.work_request_id = wr.id and om.user_id = $5
-			)
+		where a.id = $1 and wr.id = $2 and exists (
+			select 1
+			from projects pr
+			join organization_members om on om.organization_id = pr.contractor_org_id
+			where pr.work_request_id = wr.id and om.user_id = $3
 		)
-	`, strings.TrimSpace(attachmentID), strings.TrimSpace(workRequestID),
-		string(domain.WorkRequestStatusConverted), string(domain.WorkRequestStatusDeclined), strings.TrimSpace(contractorUserID)))
+	`, strings.TrimSpace(attachmentID), strings.TrimSpace(workRequestID), strings.TrimSpace(contractorUserID)))
 	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrAttachmentNotFound) {
 		return domain.Attachment{}, ErrAttachmentNotFound
 	}
@@ -142,8 +138,9 @@ func scanAttachment(scanner interface{ Scan(...any) error }) (domain.Attachment,
 	var attachment domain.Attachment
 	var workRequestID sql.NullString
 	var projectID sql.NullString
+	var uploadedByUserID sql.NullString
 	err := scanner.Scan(
-		&attachment.ID, &workRequestID, &projectID, &attachment.UploadedByUserID, &attachment.FileName,
+		&attachment.ID, &workRequestID, &projectID, &uploadedByUserID, &attachment.FileName,
 		&attachment.ContentType, &attachment.SizeBytes, &attachment.SHA256, &attachment.StorageKey, &attachment.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -154,5 +151,6 @@ func scanAttachment(scanner interface{ Scan(...any) error }) (domain.Attachment,
 	}
 	attachment.WorkRequestID = workRequestID.String
 	attachment.ProjectID = projectID.String
+	attachment.UploadedByUserID = uploadedByUserID.String
 	return attachment, nil
 }
