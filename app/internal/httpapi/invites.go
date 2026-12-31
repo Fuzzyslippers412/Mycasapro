@@ -210,18 +210,37 @@ func (s *Server) handleGetInviteTask(w http.ResponseWriter, r *http.Request) {
 			"starts_at": warranty.StartsAt, "expires_at": warranty.ExpiresAt, "created_at": warranty.CreatedAt,
 		})
 	}
+	inviteView := map[string]any{
+		"expires_at": task.Invite.ExpiresAt,
+		"created_at": task.Invite.CreatedAt,
+	}
+	workRequestView := map[string]any{
+		"title":               task.WorkRequest.Title,
+		"category":            task.WorkRequest.Category,
+		"area":                task.WorkRequest.Area,
+		"urgency":             task.WorkRequest.Urgency,
+		"description":         task.WorkRequest.Description,
+		"preferred_timing":    task.WorkRequest.PreferredTiming,
+		"attachments":         attachments,
+		"withheld_file_count": withheldFiles,
+		"status":              task.WorkRequest.Status,
+		"created_at":          task.WorkRequest.CreatedAt,
+	}
+	responseView := task.Response
+	if task.Project != nil {
+		inviteView["id"] = task.Invite.ID
+		workRequestView["id"] = task.WorkRequest.ID
+	} else if responseView != nil {
+		sanitized := *responseView
+		sanitized.InviteID = ""
+		sanitized.WorkRequestID = ""
+		responseView = &sanitized
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"invite": map[string]any{
-			"id": task.Invite.ID, "expires_at": task.Invite.ExpiresAt, "created_at": task.Invite.CreatedAt,
-		},
-		"property": task.Property,
-		"work_request": map[string]any{
-			"id": task.WorkRequest.ID, "title": task.WorkRequest.Title, "category": task.WorkRequest.Category,
-			"area": task.WorkRequest.Area, "urgency": task.WorkRequest.Urgency,
-			"description": task.WorkRequest.Description, "preferred_timing": task.WorkRequest.PreferredTiming,
-			"attachments": attachments, "withheld_file_count": withheldFiles, "status": task.WorkRequest.Status, "created_at": task.WorkRequest.CreatedAt,
-		},
-		"response":          task.Response,
+		"invite":            inviteView,
+		"property":          task.Property,
+		"work_request":      workRequestView,
+		"response":          responseView,
 		"project":           task.Project,
 		"appointments":      task.Appointments,
 		"messages":          messages,
@@ -320,6 +339,8 @@ func (s *Server) handleCreateGuestEstimate(w http.ResponseWriter, r *http.Reques
 		writeInviteStoreError(w, err)
 		return
 	}
+	estimate.InviteID = ""
+	estimate.WorkRequestID = ""
 	writeJSON(w, http.StatusCreated, estimate)
 }
 

@@ -102,13 +102,14 @@ export type GuestEstimate = {
 };
 
 export type PublicInviteTask = {
-  invite: Pick<WorkRequestInvite, "id" | "expires_at" | "created_at">;
+  invite: Pick<WorkRequestInvite, "expires_at" | "created_at"> & Partial<Pick<WorkRequestInvite, "id">>;
   property: Pick<Property, "city" | "region" | "country_code"> &
     Partial<Pick<Property, "label" | "address_line_1" | "address_line_2" | "postal_code">>;
   work_request: Pick<
     WorkRequest,
-    "id" | "title" | "category" | "area" | "urgency" | "description" | "preferred_timing" | "status" | "created_at"
-  > & { attachments: Attachment[]; withheld_file_count?: number };
+    "title" | "category" | "area" | "urgency" | "description" | "preferred_timing" | "status" | "created_at"
+  > &
+    Partial<Pick<WorkRequest, "id">> & { attachments: Attachment[]; withheld_file_count?: number };
   response?: GuestEstimate;
   project?: Project;
   appointments?: Appointment[];
@@ -128,6 +129,34 @@ export type PublicInviteTask = {
   >;
 };
 
+export type DashboardUpcomingVisit = {
+  appointment_id: string;
+  project_id: string;
+  property_id: string;
+  project_title: string;
+  title: string;
+  starts_at: string;
+  ends_at: string;
+};
+
+export type DashboardOpenInvoice = {
+  invoice_id: string;
+  project_id: string;
+  property_id: string;
+  project_title: string;
+  summary: string;
+  outstanding_amount_cents: number;
+  due_at: string;
+};
+
+export type DashboardPendingApproval = {
+  kind: string;
+  property_id: string;
+  project_id?: string;
+  work_request_id?: string;
+  title: string;
+};
+
 export type HomeownerDashboard = {
   homeowner_user_id: string;
   summary: {
@@ -138,12 +167,16 @@ export type HomeownerDashboard = {
     active_project_count: number;
     completed_project_count: number;
     outstanding_invoice_count: number;
+    outstanding_amount_cents?: number;
     requests_by_status: Record<string, number>;
   };
   properties: Property[];
   work_requests: WorkRequest[];
   active_projects: ProjectWorkspaceItem[];
   project_history: ProjectWorkspaceItem[];
+  upcoming_visits?: DashboardUpcomingVisit[];
+  open_invoices?: DashboardOpenInvoice[];
+  pending_approvals?: DashboardPendingApproval[];
 };
 
 export type Organization = {
@@ -174,6 +207,8 @@ export type ProjectWorkspaceItem = {
   project: Project;
   property: Property;
   work_request?: WorkRequest;
+  contractor_name?: string;
+  contractor_email?: string;
 };
 
 export type ProjectWorkUpdate = {
@@ -379,4 +414,62 @@ export type ProjectDetail = {
     description: string;
     created_at: string;
   }>;
+};
+
+export type HomeSpace = {
+  id: string;
+  property_id: string;
+  name: string;
+  floor_or_zone?: string;
+  notes?: string;
+  created_at: string;
+};
+
+export type HomeAsset = {
+  id: string;
+  property_id: string;
+  space_id?: string;
+  name: string;
+  category: string;
+  manufacturer?: string;
+  model_number?: string;
+  serial_number?: string;
+  installed_on?: string;
+  warranty_expires_on?: string;
+  notes?: string;
+  created_at: string;
+};
+
+export type HomeDocument = {
+  id: string;
+  property_id: string;
+  asset_id?: string;
+  title: string;
+  doc_type: "manual" | "warranty" | "receipt" | "permit" | "inspection" | "other" | string;
+  file_name: string;
+  content_type: string;
+  size_bytes: number;
+  created_at: string;
+  content_path?: string;
+};
+
+export type HomeTeamMember = {
+  id: string;
+  property_id: string;
+  contractor_org_id?: string;
+  display_name: string;
+  trade?: string;
+  phone?: string;
+  email?: string;
+  notes?: string;
+  last_project_id?: string;
+  created_at: string;
+};
+
+export type HomePassport = {
+  property: Property;
+  spaces: HomeSpace[];
+  assets: HomeAsset[];
+  documents: HomeDocument[];
+  team_members: HomeTeamMember[];
 };

@@ -32,6 +32,7 @@ type Config struct {
 	StripePublishableKey string
 	StripeWebhookSecret  string
 	StripeCurrency       string
+	EnableFamilyAI       bool
 
 	// OpenRequestsEnabled lets homeowners publish a request to every contractor account.
 	// It has no environment setting on purpose: it stays off until trade, service area,
@@ -75,6 +76,7 @@ func Load() Config {
 		StripePublishableKey: strings.TrimSpace(os.Getenv("APP_STRIPE_PUBLISHABLE_KEY")),
 		StripeWebhookSecret:  strings.TrimSpace(os.Getenv("APP_STRIPE_WEBHOOK_SECRET")),
 		StripeCurrency:       strings.ToLower(envOr("APP_STRIPE_CURRENCY", "usd")),
+		EnableFamilyAI:       envBoolDefault("APP_ENABLE_FAMILY_AI", false),
 	}
 }
 

@@ -16,7 +16,18 @@ import (
 
 const tenkiangIntegrationKind = "tenkiang_readonly"
 
+func (s *Server) requireFamilyAIEnabled(w http.ResponseWriter) bool {
+	if !s.cfg.EnableFamilyAI {
+		writeError(w, http.StatusNotFound, "family_ai_disabled", "the Galidima integration is not enabled on this installation")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleGetTenkiangConnection(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFamilyAIEnabled(w) {
+		return
+	}
 	homeownerID, ok := requirePathValue(w, r, "homeownerID")
 	if !ok {
 		return
@@ -34,6 +45,9 @@ func (s *Server) handleGetTenkiangConnection(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleCreateTenkiangConnection(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFamilyAIEnabled(w) {
+		return
+	}
 	homeownerID, ok := requirePathValue(w, r, "homeownerID")
 	if !ok {
 		return
@@ -57,6 +71,9 @@ func (s *Server) handleCreateTenkiangConnection(w http.ResponseWriter, r *http.R
 }
 
 func (s *Server) handleRevokeTenkiangConnection(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFamilyAIEnabled(w) {
+		return
+	}
 	homeownerID, ok := requirePathValue(w, r, "homeownerID")
 	if !ok {
 		return
@@ -69,6 +86,9 @@ func (s *Server) handleRevokeTenkiangConnection(w http.ResponseWriter, r *http.R
 }
 
 func (s *Server) handleTenkiangSnapshot(w http.ResponseWriter, r *http.Request) {
+	if !s.requireFamilyAIEnabled(w) {
+		return
+	}
 	raw := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 	if !strings.HasPrefix(raw, "mcp_tenkiang_") {
 		writeError(w, http.StatusUnauthorized, "integration_auth_required", "a Galidima read-only token is required")

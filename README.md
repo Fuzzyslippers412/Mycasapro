@@ -95,6 +95,35 @@ make run-web
 
 The memory backend is blocked when `APP_ENV=production`.
 
+### Public contractor links without a server (Cloudflare tunnel)
+
+If you want a contractor to open a private invite link from their phone, you can run a public tunnel from your local machine.
+
+Requirements:
+
+- internet connection
+- `cloudflared` installed
+
+macOS install:
+
+```bash
+brew install cloudflare/cloudflare/cloudflared
+```
+
+Start a public tunnel and local stack:
+
+```bash
+make tunnel-up
+```
+
+Stop it:
+
+```bash
+make tunnel-down
+```
+
+`make tunnel-up` rewrites runtime URLs so invitation links use the public tunnel hostname instead of `127.0.0.1`.
+
 ## Deploy publicly
 
 The production package runs the web app, API, PostgreSQL, private uploads, SMTP delivery, and automatic HTTPS on one Linux server:

@@ -533,4 +533,5 @@ type Store interface {
 	GetCompletionClaimAttachmentForHomeowner(context.Context, string, string, string, string) (domain.Attachment, error)
 	GetCompletionClaimAttachmentForContractor(context.Context, string, string, string, string) (domain.Attachment, error)
 	GetCompletionClaimAttachmentForInvite(context.Context, string, string, string, time.Time) (domain.Attachment, error)
+	HomePassportStore
 }

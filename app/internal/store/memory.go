@@ -38,6 +38,10 @@ type MemoryStore struct {
 	completionClaims   []domain.ProjectCompletionClaim
 	workUpdates        []domain.ProjectWorkUpdate
 	memberships        []organizationMembership
+	homeSpaces         []domain.HomeSpace
+	homeAssets         []domain.HomeAsset
+	homeDocuments      []domain.HomeDocument
+	homeTeamMembers    []domain.HomeTeamMember
 }
 
 type memorySession struct {
@@ -89,6 +93,10 @@ func NewMemoryStore() *MemoryStore {
 		completionClaims:  []domain.ProjectCompletionClaim{},
 		workUpdates:       []domain.ProjectWorkUpdate{},
 		memberships:       []organizationMembership{},
+		homeSpaces:        []domain.HomeSpace{},
+		homeAssets:        []domain.HomeAsset{},
+		homeDocuments:     []domain.HomeDocument{},
+		homeTeamMembers:   []domain.HomeTeamMember{},
 	}
 }
 
@@ -424,88 +432,6 @@ func (s *MemoryStore) listWorkRequestAttachmentsLocked(workRequestID string) []d
 	}
 	slices.SortFunc(out, func(a, b domain.Attachment) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return out
-}
-
-func (s *MemoryStore) GetHomeownerDashboard(ctx context.Context, homeownerUserID string) (domain.HomeownerDashboard, error) {
-	properties, err := s.ListProperties(ctx, homeownerUserID)
-	if err != nil {
-		return domain.HomeownerDashboard{}, err
-	}
-	workRequests, err := s.ListWorkRequests(ctx, homeownerUserID)
-	if err != nil {
-		return domain.HomeownerDashboard{}, err
-	}
-	projects, err := s.ListProjectsForHomeowner(ctx, homeownerUserID)
-	if err != nil {
-		return domain.HomeownerDashboard{}, err
-	}
-	activeProjects, projectHistory := partitionProjectWorkspace(projects)
-
-	summary := domain.DashboardSummary{
-		PropertyCount:           len(properties),
-		ScheduledVisitCount:     0,
-		ActiveProjectCount:      len(activeProjects),
-		CompletedProjectCount:   completedProjectCount(projectHistory),
-		OutstandingInvoiceCount: 0,
-		RequestsByStatus:        map[string]int{},
-		OpenRepairCount:         len(activeProjects),
-	}
-	for _, workRequest := range workRequests {
-		summary.RequestsByStatus[string(workRequest.Status)]++
-		switch workRequest.Status {
-		case domain.WorkRequestStatusQuoted:
-			summary.PendingApprovalCount++
-			summary.OpenRepairCount++
-		case domain.WorkRequestStatusDeclined, domain.WorkRequestStatusConverted:
-			// terminal from homeowner board perspective
-		default:
-			summary.OpenRepairCount++
-		}
-	}
-	s.mu.RLock()
-	now := time.Now().UTC()
-	for _, project := range activeProjects {
-		latest, ok := s.latestEstimateForProjectLocked(project.Project.ID)
-		if ok && latest.Status == domain.EstimateStatusSent {
-			summary.PendingApprovalCount++
-		}
-		for _, appointment := range s.listAppointmentsForProjectLocked(project.Project.ID) {
-			switch appointment.Status {
-			case domain.AppointmentStatusProposed:
-				summary.PendingApprovalCount++
-			case domain.AppointmentStatusScheduled:
-				if appointment.EndsAt.Before(now) {
-					continue
-				}
-				summary.ScheduledVisitCount++
-			}
-		}
-		for _, invoice := range s.listInvoicesForProjectLocked(project.Project.ID) {
-			if invoice.OutstandingAmountCents > 0 {
-				summary.OutstandingInvoiceCount++
-			}
-		}
-		if project.Project.Status == domain.ProjectStatusCompletionReview {
-			summary.PendingApprovalCount++
-		}
-	}
-	for _, project := range projectHistory {
-		for _, invoice := range s.listInvoicesForProjectLocked(project.Project.ID) {
-			if invoice.OutstandingAmountCents > 0 {
-				summary.OutstandingInvoiceCount++
-			}
-		}
-	}
-	s.mu.RUnlock()
-
-	return domain.HomeownerDashboard{
-		HomeownerUserID: homeownerUserID,
-		Summary:         summary,
-		Properties:      properties,
-		WorkRequests:    workRequests,
-		ActiveProjects:  activeProjects,
-		ProjectHistory:  projectHistory,
-	}, nil
 }
 
 func (s *MemoryStore) CreateOrganization(_ context.Context, input CreateOrganizationInput) (domain.Organization, error) {
@@ -1417,6 +1343,32 @@ func (s *MemoryStore) buildProjectWorkspaceLocked(project domain.Project, proper
 	item := domain.ProjectWorkspaceItem{
 		Project:  project,
 		Property: property,
+	}
+	if project.ContractorOrgID != "" {
+		if org, ok := s.organizationByIDLocked(project.ContractorOrgID); ok {
+			item.ContractorName = org.Name
+		}
+		for _, ge := range s.guestEstimates {
+			if ge.AwardedProjectID == project.ID && strings.TrimSpace(ge.Email) != "" {
+				item.ContractorEmail = ge.Email
+				break
+			}
+		}
+		if item.ContractorEmail == "" {
+			for _, m := range s.memberships {
+				if m.OrganizationID == project.ContractorOrgID {
+					for _, cred := range s.users {
+						if cred.User.ID == m.UserID {
+							item.ContractorEmail = cred.User.Email
+							break
+						}
+					}
+					if item.ContractorEmail != "" {
+						break
+					}
+				}
+			}
+		}
 	}
 	if project.WorkRequestID != "" {
 		if workRequest, ok := s.workRequestByIDLocked(project.WorkRequestID); ok {

@@ -241,6 +241,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/invites/{token}/completion-claims/{claimID}/attachments", s.handleUploadGuestCompletionClaimAttachment)
 	s.mux.HandleFunc("GET /api/v1/invites/{token}/completion-claims/{claimID}/attachments/{attachmentID}", s.handleDownloadGuestCompletionClaimAttachment)
 	s.mux.HandleFunc("GET /api/v1/invites/{token}/attachments/{attachmentID}", s.handleDownloadInviteAttachment)
+	s.registerHomePassportRoutes()
 }
 
 func (s *Server) handleRoot(w http.ResponseWriter, _ *http.Request) {
@@ -287,6 +288,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, _ *http.Request) {
 		"payments_provider": s.cfg.PaymentsProvider,
 		"provider_payments": s.cfg.StripeEnabled(),
 		"open_requests":     s.cfg.OpenRequestsEnabled,
+		"family_ai_enabled": s.cfg.EnableFamilyAI,
 		"roles": []string{
 			"homeowner",
 			"contractor",
@@ -303,6 +305,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, _ *http.Request) {
 			"invoices",
 			"payments",
 			"messages",
+			"home_passport",
 		},
 	})
 }

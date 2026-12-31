@@ -1,4 +1,4 @@
-.PHONY: setup ensure-web-deps verify test test-app test-cli test-web test-postgres test-e2e build build-app build-cli build-web run-db stop-db run-app run-app-memory run-web local-up local-down
+.PHONY: setup ensure-web-deps verify test test-app test-cli test-web test-postgres test-e2e build build-app build-cli build-web run-db stop-db run-app run-app-memory run-web local-up local-down tunnel-up tunnel-down
 
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 
@@ -69,3 +69,9 @@ local-up:
 
 local-down:
 	docker compose -f "$(ROOT)/infra/docker-compose.local-build.yml" down
+
+tunnel-up:
+	sh "$(ROOT)/infra/tunnel-up.sh"
+
+tunnel-down:
+	sh "$(ROOT)/infra/tunnel-down.sh"

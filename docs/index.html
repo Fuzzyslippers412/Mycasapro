@@ -3,20 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="MyCasaPro keeps home repairs, contractor estimates, visits, and payments in one private record.">
+  <meta name="description" content="MyCasaPro keeps home repairs, contractor estimates, visits, documents, and payments in one private record.">
   <meta name="theme-color" content="#f1eee7">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://www.mycasapro.com/">
-  <meta property="og:title" content="MyCasaPro — Home repair, clearly documented">
+  <meta property="og:title" content="MyCasaPro: Home repair, clearly documented">
   <meta property="og:description" content="MyCasaPro keeps repairs, contractor estimates, visits, documents, and payment history with the home, not scattered across messages and folders.">
   <meta property="og:image" content="https://www.mycasapro.com/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="MyCasaPro — Home repair, clearly documented">
+  <meta name="twitter:title" content="MyCasaPro: Home repair, clearly documented">
   <meta name="twitter:description" content="MyCasaPro keeps repairs, contractor estimates, visits, documents, and payment history with the home, not scattered across messages and folders.">
   <meta name="twitter:image" content="https://www.mycasapro.com/og-image.png">
-  <title>MyCasaPro — Home repair, clearly documented</title>
+  <title>MyCasaPro: Home repair, clearly documented</title>
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="preload" href="./fonts/newsreader-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="./fonts/newsreader-italic-latin.woff2" as="font" type="font/woff2" crossorigin>
@@ -47,8 +47,9 @@
       --canvas: #f1eee7;
       --paper: #fbfaf6;
       --ink: #24251f;
-      --muted: #5b5a52;
+      --muted: #4e4e46;
       --line: #ccc6b9;
+      --control-border: #7a756b;
       --green: #365747;
       --green-dark: #284235;
       --serif: "Newsreader", Georgia, "Times New Roman", serif;
@@ -63,19 +64,27 @@
       color: var(--ink);
       background: var(--canvas);
       font-family: var(--sans);
+      font-size: 1rem;
+      line-height: 1.6;
       -webkit-font-smoothing: antialiased;
+    }
+    .header-wrap {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: var(--canvas);
+      border-bottom: 1px solid var(--line);
     }
     header, main, footer {
       width: min(1180px, calc(100% - 3rem));
       margin-inline: auto;
     }
     header {
-      min-height: 6.25rem;
+      min-height: 5.5rem;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 1rem;
-      border-bottom: 1px solid var(--line);
     }
     .brand {
       font-family: var(--serif);
@@ -85,33 +94,28 @@
       line-height: 1;
     }
     .brand span {
-      margin-left: 0.22rem;
+      margin-left: 0.2rem;
       color: var(--green);
-      font: 600 0.64rem/1 var(--sans);
-      letter-spacing: 0.16em;
-      text-transform: uppercase;
-      vertical-align: 0.08rem;
+      font: 600 0.8125rem/1 var(--sans);
+      letter-spacing: 0.02em;
     }
     header small,
     footer {
       color: var(--muted);
-      font: 600 0.68rem/1.4 var(--sans);
-      letter-spacing: 0.13em;
-      text-transform: uppercase;
+      font: 500 0.875rem/1.4 var(--sans);
     }
     main {
-      min-height: calc(100vh - 11.75rem);
+      min-height: calc(100vh - 11rem);
       display: grid;
       grid-template-columns: minmax(0, 1.02fr) minmax(430px, 0.98fr);
       align-items: center;
       gap: clamp(2.25rem, 5vw, 4.5rem);
-      padding: clamp(3.25rem, 7vh, 5.5rem) 0;
+      padding: clamp(3rem, 7vh, 5rem) 0;
     }
     .kicker {
       margin: 0 0 1rem;
       color: var(--green);
-      font: 500 0.95rem/1.3 var(--sans);
-      letter-spacing: 0.005em;
+      font: 600 0.9375rem/1.3 var(--sans);
     }
     h1 {
       max-width: 10ch;
@@ -127,10 +131,10 @@
       color: var(--green);
     }
     .lead {
-      max-width: 34rem;
-      margin: 1.85rem 0 0;
+      max-width: 36rem;
+      margin: 1.75rem 0 0;
       color: var(--muted);
-      font: 400 1.03rem/1.68 var(--sans);
+      font: 400 1.0625rem/1.65 var(--sans);
     }
     aside {
       min-width: 0;
@@ -140,7 +144,7 @@
     aside > p {
       margin: 0;
       color: var(--muted);
-      font: 400 0.94rem/1.68 var(--sans);
+      font: 400 1rem/1.65 var(--sans);
     }
     .install {
       margin-top: 1.85rem;
@@ -149,73 +153,72 @@
     }
     .install-heading {
       display: block;
-      margin-bottom: 0.95rem;
+      margin-bottom: 1rem;
       color: var(--ink);
-      font: 600 0.7rem/1.2 var(--sans);
-      letter-spacing: 0.14em;
-      text-transform: uppercase;
+      font: 600 0.9375rem/1.3 var(--sans);
     }
     .cmd-group + .cmd-group {
-      margin-top: 0.85rem;
+      margin-top: 1rem;
     }
     .cmd-label {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 0.35rem;
+      margin-bottom: 0.4rem;
       color: var(--muted);
-      font: 500 0.74rem/1.2 var(--sans);
+      font: 500 0.875rem/1.3 var(--sans);
     }
     .cmd-row {
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
       align-items: stretch;
       background: #232621;
-      border: 1px solid #232621;
+      border: 1px solid var(--control-border);
       border-radius: 2px;
     }
     code {
-      display: block;
+      display: flex;
+      align-items: center;
       overflow-x: auto;
-      padding: 0.8rem 0.9rem;
+      min-height: 2.75rem;
+      padding: 0.65rem 0.9rem;
       color: #f6f3ec;
-      font: 400 0.74rem/1.45 var(--mono);
+      font: 400 0.875rem/1.45 var(--mono);
       white-space: nowrap;
       scrollbar-width: thin;
     }
     .copy-btn {
       appearance: none;
       border: 0;
-      border-left: 1px solid rgba(246, 243, 236, 0.16);
+      border-left: 1px solid #6f746b;
       background: transparent;
-      color: #d7d4ca;
-      padding: 0 0.8rem;
-      min-width: 4.5rem;
-      font: 600 0.68rem/1 var(--sans);
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
+      color: #f1eee7;
+      padding: 0 0.95rem;
+      min-width: 4.75rem;
+      min-height: 2.75rem;
+      font: 600 0.875rem/1 var(--sans);
       cursor: pointer;
       transition: background-color 0.15s ease, color 0.15s ease;
     }
     .copy-btn:hover {
-      background: rgba(246, 243, 236, 0.08);
+      background: #31362e;
       color: #ffffff;
     }
     .copy-btn:focus-visible {
-      outline: 2px solid #8fb39e;
+      outline: 2px solid #b6d6c3;
       outline-offset: -2px;
     }
     .copy-btn[data-copied="true"] {
-      color: #a9d1ba;
+      color: #b6d6c3;
     }
     .repo-link {
       display: inline-flex;
       align-items: center;
+      min-height: 2.75rem;
       gap: 0.45rem;
-      margin-top: 1.6rem;
+      margin-top: 1.4rem;
       color: var(--green);
-      font: 600 0.82rem/1.3 var(--sans);
-      letter-spacing: 0.01em;
+      font: 600 0.9375rem/1.3 var(--sans);
       text-decoration: underline;
       text-decoration-thickness: 1px;
       text-underline-offset: 0.28rem;
@@ -226,10 +229,10 @@
     }
     .repo-link:focus-visible {
       outline: 2px solid var(--green);
-      outline-offset: 4px;
+      outline-offset: 2px;
     }
     footer {
-      min-height: 5.5rem;
+      min-height: 5rem;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -254,7 +257,7 @@
         width: calc(100% - 2rem);
       }
       header {
-        min-height: 4.75rem;
+        min-height: 4.5rem;
       }
       header small {
         display: none;
@@ -264,11 +267,11 @@
       }
       .lead {
         margin-top: 1.35rem;
-        font-size: 0.96rem;
+        font-size: 1rem;
       }
       code {
-        font-size: 0.7rem;
-        padding: 0.75rem;
+        font-size: 0.8125rem;
+        padding: 0.65rem 0.75rem;
       }
     }
     @media (prefers-reduced-motion: reduce) {
@@ -277,22 +280,24 @@
   </style>
 </head>
 <body>
-  <header>
-    <div class="brand">MyCasa<span>Pro</span></div>
-    <small>Home repair, clearly documented</small>
-  </header>
+  <div class="header-wrap">
+    <header>
+      <div class="brand">MyCasa<span>Pro</span></div>
+      <small>Home repair, clearly documented</small>
+    </header>
+  </div>
   <main>
     <section>
       <p class="kicker">A private home register</p>
       <h1>Care for the place that is <em>yours.</em></h1>
-      <p class="lead">MyCasaPro keeps repairs, contractor estimates, visits, documents, and payment history with the home, not scattered across messages and folders.</p>
+      <p class="lead">MyCasaPro keeps repairs, contractor estimates, visits, rooms, systems, documents, and payment history with the home, not scattered across messages and folders.</p>
     </section>
     <aside>
       <p>Run a private homeowner and contractor workspace on your own computer. Your database and repair documents remain in durable local storage.</p>
       <div class="install">
         <strong class="install-heading">Install on your computer</strong>
         <div class="cmd-group">
-          <div class="cmd-label"><span>macOS &amp; Linux</span></div>
+          <div class="cmd-label"><span>macOS and Linux</span></div>
           <div class="cmd-row">
             <code id="cmd-unix">curl -fsSL https://www.mycasapro.com/install.sh | sh</code>
             <button class="copy-btn" type="button" data-copy="cmd-unix" aria-label="Copy macOS and Linux install command">Copy</button>

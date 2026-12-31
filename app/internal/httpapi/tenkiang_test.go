@@ -8,9 +8,89 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Fuzzyslippers412/Mycasapro/app/internal/config"
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/domain"
 	"github.com/Fuzzyslippers412/Mycasapro/app/internal/store"
 )
+
+func TestFamilyAIDisabledByDefault(t *testing.T) {
+	t.Setenv("APP_ENABLE_FAMILY_AI", "")
+	if config.Load().EnableFamilyAI {
+		t.Fatal("APP_ENABLE_FAMILY_AI must default to false")
+	}
+
+	t.Setenv("APP_ENABLE_FAMILY_AI", "true")
+	if !config.Load().EnableFamilyAI {
+		t.Fatal("APP_ENABLE_FAMILY_AI=true should enable EnableFamilyAI")
+	}
+	t.Setenv("APP_ENABLE_FAMILY_AI", "")
+
+	repository := newTestStore(t)
+	homeowner, err := repository.CreateUser(context.Background(), store.CreateUserInput{
+		Email:        "family-default@example.com",
+		DisplayName:  "Tenkiang Family",
+		PasswordHash: "test-password-hash",
+		Role:         domain.RoleHomeowner,
+	})
+	if err != nil {
+		t.Fatalf("create homeowner: %v", err)
+	}
+
+	disabledCfg := testConfig()
+	disabledCfg.EnableFamilyAI = false
+	disabledServer := newSecuredTestServer(disabledCfg, repository)
+
+	metaReq := httptest.NewRequest(http.MethodGet, "/api/v1/meta", nil)
+	metaResp := httptest.NewRecorder()
+	disabledServer.Handler.ServeHTTP(metaResp, metaReq)
+	if metaResp.Code != http.StatusOK {
+		t.Fatalf("meta status: got=%d body=%s", metaResp.Code, metaResp.Body.String())
+	}
+	var metaPayload struct {
+		FamilyAIEnabled bool `json:"family_ai_enabled"`
+	}
+	if err := json.Unmarshal(metaResp.Body.Bytes(), &metaPayload); err != nil {
+		t.Fatalf("decode meta: %v", err)
+	}
+	if metaPayload.FamilyAIEnabled {
+		t.Fatal("family_ai_enabled must be false when EnableFamilyAI is false")
+	}
+
+	for _, check := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/homeowners/" + homeowner.ID + "/integrations/tenkiang"},
+		{http.MethodPost, "/api/v1/homeowners/" + homeowner.ID + "/integrations/tenkiang"},
+		{http.MethodDelete, "/api/v1/homeowners/" + homeowner.ID + "/integrations/tenkiang"},
+		{http.MethodGet, "/api/v1/homeowners/" + homeowner.ID + "/integrations/galidima"},
+		{http.MethodPost, "/api/v1/homeowners/" + homeowner.ID + "/integrations/galidima"},
+		{http.MethodDelete, "/api/v1/homeowners/" + homeowner.ID + "/integrations/galidima"},
+		{http.MethodGet, "/api/v1/integrations/tenkiang/snapshot"},
+		{http.MethodGet, "/api/v1/integrations/galidima/snapshot"},
+	} {
+		req := httptest.NewRequest(check.method, check.path, nil)
+		resp := httptest.NewRecorder()
+		disabledServer.Handler.ServeHTTP(resp, req)
+		if resp.Code != http.StatusNotFound {
+			t.Fatalf("%s %s while disabled: got=%d want=%d body=%s", check.method, check.path, resp.Code, http.StatusNotFound, resp.Body.String())
+		}
+	}
+
+	enabledCfg := testConfig()
+	enabledCfg.EnableFamilyAI = true
+	enabledServer := newSecuredTestServer(enabledCfg, repository)
+
+	enabledMetaReq := httptest.NewRequest(http.MethodGet, "/api/v1/meta", nil)
+	enabledMetaResp := httptest.NewRecorder()
+	enabledServer.Handler.ServeHTTP(enabledMetaResp, enabledMetaReq)
+	if err := json.Unmarshal(enabledMetaResp.Body.Bytes(), &metaPayload); err != nil {
+		t.Fatalf("decode enabled meta: %v", err)
+	}
+	if !metaPayload.FamilyAIEnabled {
+		t.Fatal("family_ai_enabled must be true when EnableFamilyAI is true")
+	}
+}
 
 func TestTenkiangReadOnlyTokenLifecycle(t *testing.T) {
 	repository := newTestStore(t)
@@ -49,7 +129,9 @@ func TestTenkiangReadOnlyTokenLifecycle(t *testing.T) {
 	if _, err := repository.AwardOpportunityInterest(context.Background(), store.AwardOpportunityInterestInput{HomeownerUserID: homeowner.ID, WorkRequestID: workRequest.ID, InterestID: interest.ID}); err != nil {
 		t.Fatalf("award project: %v", err)
 	}
-	server := newSecuredTestServer(testConfig(), repository)
+	cfg := testConfig()
+	cfg.EnableFamilyAI = true
+	server := newSecuredTestServer(cfg, repository)
 	connectionPath := "/api/v1/homeowners/" + homeowner.ID + "/integrations/tenkiang"
 
 	createReq := httptest.NewRequest(http.MethodPost, connectionPath, nil)

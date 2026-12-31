@@ -107,7 +107,7 @@ export function AuthGate({ requiredRole, children }: { requiredRole: AccountRole
             <h1>{requiredRole === "homeowner" ? "Care for the place that is yours." : "Good work deserves a clean record."}</h1>
             <p>
               {requiredRole === "homeowner"
-                ? "Keep repairs, visits, decisions, and documents with the home—not scattered across messages and folders."
+                ? "Keep repairs, visits, decisions, and documents attached to the home rather than scattered across messages and folders."
                 : "Keep the scope, schedule, updates, and payment history clear for every client and every address."}
             </p>
           </div>
@@ -123,8 +123,8 @@ export function AuthGate({ requiredRole, children }: { requiredRole: AccountRole
             </p>
 
             <div className="auth-tabs" role="tablist" aria-label="Account access">
-              <button className={mode === "register" ? "is-active" : ""} type="button" onClick={() => setMode("register")}>Create account</button>
-              <button className={mode === "login" ? "is-active" : ""} type="button" onClick={() => setMode("login")}>Sign in</button>
+              <button role="tab" aria-selected={mode === "register"} className={mode === "register" ? "is-active" : ""} type="button" onClick={() => setMode("register")}>Create account</button>
+              <button role="tab" aria-selected={mode === "login"} className={mode === "login" ? "is-active" : ""} type="button" onClick={() => setMode("login")}>Sign in</button>
             </div>
 
             {error ? <div className="form-error" role="alert">{error}</div> : null}

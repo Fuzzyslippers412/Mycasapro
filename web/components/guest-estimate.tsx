@@ -606,7 +606,7 @@ export function GuestEstimateView({ token }: { token: string }) {
                       <article key={warranty.id}>
                         <header><strong>{warranty.title}</strong><time>{formatDateTime(warranty.created_at)}</time></header>
                         <p>{warranty.terms}</p>
-                        <p>Starts {formatDateTime(warranty.starts_at)}{warranty.expires_at ? ` · Ends ${formatDateTime(warranty.expires_at)}` : " · No stated expiration"}</p>
+                        <p>Starts {formatDateTime(warranty.starts_at)}{warranty.expires_at ? `, ends ${formatDateTime(warranty.expires_at)}` : ", no stated expiration"}</p>
                       </article>
                     ))}
                   </div>
@@ -676,10 +676,10 @@ export function GuestEstimateView({ token }: { token: string }) {
             <div className="form-row two-columns"><label className="field"><span>Your name</span><input name="contractor_name" autoComplete="name" required /></label><label className="field"><span>Business name <em>Optional</em></span><input name="business_name" autoComplete="organization" /></label></div>
             <label className="field full-field"><span>Email</span><input name="email" type="email" autoComplete="email" required /><small>The homeowner will use this to follow up about your estimate.</small></label>
             <label className="field full-field"><span>Scope of work</span><textarea name="summary" rows={5} placeholder="Explain what you will repair, replace, or inspect." required /></label>
-            <fieldset className="estimate-builder"><legend>Price breakdown</legend>{lines.map((line, index) => <div className="estimate-builder-row" key={line.id}><label><span>{index === 0 ? "Item" : `Item ${index + 1}`}</span><input value={line.label} onChange={(event) => updateLine(line.id, "label", event.target.value)} required /></label><label><span>Amount</span><span className="money-input"><b>$</b><input value={line.amount} onChange={(event) => updateLine(line.id, "amount", event.target.value)} inputMode="decimal" placeholder="0.00" required /></span></label>{lines.length > 1 ? <button type="button" onClick={() => removeLine(line.id)} aria-label={`Remove item ${index + 1}`}>×</button> : <span />}</div>)}<div className="estimate-builder-footer"><button type="button" onClick={addLine} disabled={lines.length >= 12}>+ Add line</button><p><span>Estimate total</span><strong>{Number.isNaN(estimateTotal) ? "Check amounts" : formatMoney(estimateTotal)}</strong></p></div></fieldset>
-            <label className="field full-field"><span>Availability <em>Optional</em></span><input name="available_timing" placeholder="For example, Tuesday afternoon or within 7 days" /></label>
+            <fieldset className="estimate-builder"><legend>Price breakdown</legend>{lines.map((line, index) => <div className={`estimate-builder-row${lines.length === 1 ? " is-single" : ""}`} key={line.id}><label><span>{index === 0 ? "Item" : `Item ${index + 1}`}</span><input value={line.label} onChange={(event) => updateLine(line.id, "label", event.target.value)} required /></label><label><span>Amount</span><span className="money-input"><b>$</b><input value={line.amount} onChange={(event) => updateLine(line.id, "amount", event.target.value)} inputMode="decimal" placeholder="0.00" required /></span></label>{lines.length > 1 ? <button type="button" onClick={() => removeLine(line.id)} aria-label={`Remove item ${index + 1}`}>×</button> : null}</div>)}<div className="estimate-builder-footer"><button type="button" onClick={addLine} disabled={lines.length >= 12}>+ Add line</button><p><span>Estimate total</span><strong>{Number.isNaN(estimateTotal) ? "Check amounts" : formatMoney(estimateTotal)}</strong></p></div></fieldset>
+            <label className="field full-field"><span>Availability <em>Optional</em></span><input name="available_timing" placeholder="Tuesday afternoon or within 7 days" /></label>
             <label className="field full-field"><span>Notes or terms <em>Optional</em></span><textarea name="notes" rows={3} placeholder="Warranty, exclusions, payment terms, or questions." /></label>
-            <div className="guest-submit"><p>By sending this estimate, you confirm the information is accurate and may be shared with the homeowner.</p><button className="primary-button" type="submit" disabled={submitting}>{submitting ? "Sending estimate..." : Number.isNaN(estimateTotal) ? "Send estimate" : `Send ${formatMoney(estimateTotal)} estimate`}</button></div>
+            <div className="guest-submit"><p>By sending this estimate, you confirm the information is accurate and may be shared with the homeowner.</p><button className="primary-button" type="submit" disabled={submitting}>{submitting ? "Sending estimate..." : Number.isNaN(estimateTotal) || estimateTotal <= 0 ? "Send estimate" : `Send ${formatMoney(estimateTotal)} estimate`}</button></div>
           </form>
         </section>
       </main>
@@ -692,7 +692,9 @@ function GuestPageFrame({ children }: { children: React.ReactNode }) {
 }
 
 function humanize(value: string) {
-  return value.replaceAll("-", " ").replaceAll("_", " ");
+  const clean = value.replaceAll("-", " ").replaceAll("_", " ").trim();
+  if (!clean) return "";
+  return clean[0].toUpperCase() + clean.slice(1);
 }
 
 function formatMoney(value: number) {
@@ -712,5 +714,7 @@ function datetimeLocalToISOString(value: FormDataEntryValue | null) {
 }
 
 function formatDateTime(value: string) {
-  return new Date(value).toLocaleString();
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(parsed);
 }

@@ -144,7 +144,7 @@ func TestGuestSeesNoAddressOrLocationBeforeAward(t *testing.T) {
 
 	token := j.invite()
 	before := j.must(nil, "GET", "/api/v1/invites/"+token, nil)
-	for _, secret := range []string{"Oak Lane", "94607", "deed", j.property, j.home.id} {
+	for _, secret := range []string{"Oak Lane", "94607", "deed", j.property, j.home.id, j.request, `"invite_id"`, `"work_request_id"`} {
 		if strings.Contains(before.body, secret) {
 			t.Errorf("guest saw %q before award: %s", secret, before.body)
 		}
@@ -159,6 +159,12 @@ func TestGuestSeesNoAddressOrLocationBeforeAward(t *testing.T) {
 	j.refused(http.StatusForbidden, nil, "GET", "/api/v1/invites/"+token+"/attachments/"+document.text("id"), nil)
 
 	estimateID := j.guestQuote(token, 5000)
+	afterQuoteBeforeAward := j.must(nil, "GET", "/api/v1/invites/"+token, nil)
+	for _, secret := range []string{"Oak Lane", "94607", j.property, j.home.id, j.request, `"invite_id"`, `"work_request_id"`} {
+		if strings.Contains(afterQuoteBeforeAward.body, secret) {
+			t.Errorf("guest saw %q after quote before award: %s", secret, afterQuoteBeforeAward.body)
+		}
+	}
 	j.must(&j.home, "POST", j.requestPath("/guest-estimates/"+estimateID+"/approve"), nil)
 	after := j.must(nil, "GET", "/api/v1/invites/"+token, nil)
 	if !strings.Contains(after.body, testStreet) || !strings.Contains(after.body, "deed.pdf") {

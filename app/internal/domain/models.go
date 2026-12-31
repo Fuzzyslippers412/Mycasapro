@@ -169,8 +169,8 @@ const (
 
 type GuestEstimate struct {
 	ID               string                  `json:"id"`
-	InviteID         string                  `json:"invite_id"`
-	WorkRequestID    string                  `json:"work_request_id"`
+	InviteID         string                  `json:"invite_id,omitempty"`
+	WorkRequestID    string                  `json:"work_request_id,omitempty"`
 	ContractorName   string                  `json:"contractor_name"`
 	BusinessName     string                  `json:"business_name,omitempty"`
 	Email            string                  `json:"email"`
@@ -260,16 +260,48 @@ type DashboardSummary struct {
 	ActiveProjectCount      int            `json:"active_project_count"`
 	CompletedProjectCount   int            `json:"completed_project_count"`
 	OutstandingInvoiceCount int            `json:"outstanding_invoice_count"`
+	OutstandingAmountCents  int64          `json:"outstanding_amount_cents"`
 	RequestsByStatus        map[string]int `json:"requests_by_status"`
 }
 
+type DashboardUpcomingVisit struct {
+	AppointmentID string    `json:"appointment_id"`
+	ProjectID     string    `json:"project_id"`
+	PropertyID    string    `json:"property_id"`
+	ProjectTitle  string    `json:"project_title"`
+	Title         string    `json:"title"`
+	StartsAt      time.Time `json:"starts_at"`
+	EndsAt        time.Time `json:"ends_at"`
+}
+
+type DashboardOpenInvoice struct {
+	InvoiceID              string    `json:"invoice_id"`
+	ProjectID              string    `json:"project_id"`
+	PropertyID             string    `json:"property_id"`
+	ProjectTitle           string    `json:"project_title"`
+	Summary                string    `json:"summary"`
+	OutstandingAmountCents int64     `json:"outstanding_amount_cents"`
+	DueAt                  time.Time `json:"due_at"`
+}
+
+type DashboardPendingApproval struct {
+	Kind          string `json:"kind"`
+	PropertyID    string `json:"property_id"`
+	ProjectID     string `json:"project_id,omitempty"`
+	WorkRequestID string `json:"work_request_id,omitempty"`
+	Title         string `json:"title"`
+}
+
 type HomeownerDashboard struct {
-	HomeownerUserID string                 `json:"homeowner_user_id"`
-	Summary         DashboardSummary       `json:"summary"`
-	Properties      []Property             `json:"properties"`
-	WorkRequests    []WorkRequest          `json:"work_requests"`
-	ActiveProjects  []ProjectWorkspaceItem `json:"active_projects"`
-	ProjectHistory  []ProjectWorkspaceItem `json:"project_history"`
+	HomeownerUserID  string                     `json:"homeowner_user_id"`
+	Summary          DashboardSummary           `json:"summary"`
+	Properties       []Property                 `json:"properties"`
+	WorkRequests     []WorkRequest              `json:"work_requests"`
+	ActiveProjects   []ProjectWorkspaceItem     `json:"active_projects"`
+	ProjectHistory   []ProjectWorkspaceItem     `json:"project_history"`
+	UpcomingVisits   []DashboardUpcomingVisit   `json:"upcoming_visits"`
+	OpenInvoices     []DashboardOpenInvoice     `json:"open_invoices"`
+	PendingApprovals []DashboardPendingApproval `json:"pending_approvals"`
 }
 
 // OpportunityProperty is all a contractor may know about a home before award.
@@ -306,9 +338,11 @@ type ContractorInboxItem struct {
 }
 
 type ProjectWorkspaceItem struct {
-	Project     Project      `json:"project"`
-	Property    Property     `json:"property"`
-	WorkRequest *WorkRequest `json:"work_request,omitempty"`
+	Project         Project      `json:"project"`
+	Property        Property     `json:"property"`
+	WorkRequest     *WorkRequest `json:"work_request,omitempty"`
+	ContractorName  string       `json:"contractor_name,omitempty"`
+	ContractorEmail string       `json:"contractor_email,omitempty"`
 }
 
 type EstimateStatus string

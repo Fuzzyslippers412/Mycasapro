@@ -26,7 +26,7 @@ func buildSyntheticTimeline(item domain.ProjectWorkspaceItem, estimates []domain
 		ID:          item.Project.ID + "-created",
 		EventType:   "project_created",
 		Title:       "Project created",
-		Description: "A contractor picked up the request and created a live project workspace.",
+		Description: "The homeowner awarded the work and opened the shared project workspace.",
 		CreatedAt:   item.Project.CreatedAt,
 	})
 
@@ -40,7 +40,7 @@ func buildSyntheticTimeline(item domain.ProjectWorkspaceItem, estimates []domain
 			ID:          estimate.ID + "-sent",
 			EventType:   "estimate_sent",
 			Title:       "Estimate sent",
-			Description: estimate.Summary + " · " + formatEstimateMoney(estimate.TotalAmountCents),
+			Description: joinTimelineClause(estimate.Summary, formatEstimateMoney(estimate.TotalAmountCents)),
 			CreatedAt:   sentAt,
 		})
 
@@ -51,7 +51,7 @@ func buildSyntheticTimeline(item domain.ProjectWorkspaceItem, estimates []domain
 				ID:          estimate.ID + "-approved",
 				EventType:   "estimate_approved",
 				Title:       "Estimate approved",
-				Description: defaultEstimateDecisionDescription(estimate.Notes, "Homeowner approved the estimate and unlocked the next project step."),
+				Description: defaultEstimateDecisionDescription(estimate.Notes, "Homeowner approved the estimate so scheduling and work can proceed."),
 				CreatedAt:   *estimate.DecidedAt,
 			})
 		}
@@ -125,7 +125,7 @@ func buildSyntheticTimeline(item domain.ProjectWorkspaceItem, estimates []domain
 			ID:          invoice.ID + "-issued",
 			EventType:   "invoice_issued",
 			Title:       "Invoice sent",
-			Description: invoice.Summary + " · " + formatEstimateMoney(invoice.AmountCents),
+			Description: joinTimelineClause(invoice.Summary, formatEstimateMoney(invoice.AmountCents)),
 			CreatedAt:   invoice.IssuedAt,
 		})
 
@@ -221,7 +221,7 @@ func buildSyntheticTimeline(item domain.ProjectWorkspaceItem, estimates []domain
 	for _, changeOrder := range changeOrders {
 		events = append(events, domain.ProjectTimelineEvent{
 			ID: changeOrder.ID + "-proposed", EventType: "change_order_proposed", Title: "Change order proposed",
-			Description: changeOrder.Summary + " · " + formatEstimateMoney(changeOrder.TotalDeltaCents), CreatedAt: changeOrder.CreatedAt,
+			Description: joinTimelineClause(changeOrder.Summary, formatEstimateMoney(changeOrder.TotalDeltaCents)), CreatedAt: changeOrder.CreatedAt,
 		})
 		if changeOrder.DecidedAt == nil {
 			continue
@@ -241,9 +241,9 @@ func buildSyntheticTimeline(item domain.ProjectWorkspaceItem, estimates []domain
 	}
 
 	for _, warranty := range warranties {
-		description := warranty.Terms
+		description := strings.TrimSpace(warranty.Terms)
 		if warranty.ExpiresAt != nil {
-			description = fmt.Sprintf("%s · Coverage ends %s", warranty.Terms, warranty.ExpiresAt.Local().Format("Jan 2, 2006"))
+			description = joinTimelineClause(warranty.Terms, "coverage ends "+warranty.ExpiresAt.Local().Format("Jan 2, 2006"))
 		}
 		events = append(events, domain.ProjectTimelineEvent{
 			ID: warranty.ID + "-issued", EventType: "warranty_issued", Title: warranty.Title,
@@ -369,6 +369,14 @@ func defaultChangeOrderDecisionDescription(note string, fallback string) string 
 	return fallback
 }
 
+func joinTimelineClause(lead string, tail string) string {
+	clean := strings.TrimRight(strings.TrimSpace(lead), ".")
+	if clean == "" {
+		return tail
+	}
+	return clean + ", " + tail
+}
+
 func completionSubmissionDescription(claim domain.ProjectCompletionClaim) string {
 	description := strings.TrimSpace(claim.Summary)
 	if len(claim.Attachments) == 0 {
@@ -378,5 +386,5 @@ func completionSubmissionDescription(claim domain.ProjectCompletionClaim) string
 	if len(claim.Attachments) == 1 {
 		label = "evidence file attached"
 	}
-	return fmt.Sprintf("%s · %d %s", description, len(claim.Attachments), label)
+	return joinTimelineClause(description, fmt.Sprintf("%d %s", len(claim.Attachments), label))
 }

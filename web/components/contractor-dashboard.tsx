@@ -28,6 +28,7 @@ export function ContractorDashboardView() {
   const [startingPayments, setStartingPayments] = useState(false);
   const [providerPaymentsEnabled, setProviderPaymentsEnabled] = useState(false);
   const [openRequestsAvailable, setOpenRequestsAvailable] = useState(false);
+  const [emailDeliveryAvailable, setEmailDeliveryAvailable] = useState(false);
   const [expressingRequestID, setExpressingRequestID] = useState<string | null>(null);
   const [activeOrganizationID, setActiveOrganizationID] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
@@ -58,10 +59,11 @@ export function ContractorDashboardView() {
 
   useEffect(() => {
     void apiFetch("/api/v1/meta")
-      .then(async (response) => response.ok ? response.json() as Promise<{ provider_payments?: boolean; open_requests?: boolean }> : null)
+      .then(async (response) => response.ok ? response.json() as Promise<{ provider_payments?: boolean; open_requests?: boolean; email_delivery?: boolean }> : null)
       .then((meta) => {
         setProviderPaymentsEnabled(Boolean(meta?.provider_payments));
         setOpenRequestsAvailable(Boolean(meta?.open_requests));
+        setEmailDeliveryAvailable(Boolean(meta?.email_delivery));
       })
       .catch(() => setProviderPaymentsEnabled(false));
   }, []);
@@ -158,13 +160,33 @@ export function ContractorDashboardView() {
     }
   }
 
+  const hasOrganizations = dashboard.organizations.length > 0;
+  useEffect(() => {
+    if (loading || !hasOrganizations) return;
+    const scrollToHash = () => {
+      const targetID = window.location.hash.replace(/^#/, "");
+      if (!targetID) return;
+      if (targetID === "today") {
+        window.scrollTo({ top: 0 });
+        return;
+      }
+      document.getElementById(targetID)?.scrollIntoView({ block: "start" });
+    };
+    const frame = window.requestAnimationFrame(scrollToHash);
+    window.addEventListener("hashchange", scrollToHash);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("hashchange", scrollToHash);
+    };
+  }, [hasOrganizations, loading]);
+
   if (loading) {
     return <SiteShell role="contractor" title={`Welcome, ${firstName(user.display_name)}`} description="Loading your work queue..."><div className="section-card skeleton-card"><div className="skeleton skeleton-title" /><div className="skeleton skeleton-block tall" /></div></SiteShell>;
   }
 
   if (dashboard.organizations.length === 0) {
     return (
-      <SiteShell role="contractor" title={`Welcome, ${firstName(user.display_name)}`} description="Set up the company that will own estimates, jobs, and invoices.">
+      <SiteShell role="contractor" onboarding title={`Welcome, ${firstName(user.display_name)}`} description="Set up the company that will own estimates, jobs, and invoices.">
         {notice ? <div className="page-notice">{notice}</div> : null}
         <section className="onboarding-layout">
           <div className="onboarding-intro">
@@ -200,7 +222,7 @@ export function ContractorDashboardView() {
         <label className="workspace-switcher"><span>Reviewing opportunities as</span><select value={organization.id} onChange={(event) => setActiveOrganizationID(event.target.value)}>{dashboard.organizations.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
       ) : null}
 
-      <section className="section-card payment-readiness-card" aria-labelledby="payment-readiness-title">
+      <section className="section-card payment-readiness-card" id="payments" aria-labelledby="payment-readiness-title">
         <div className="section-heading-row">
           <div><p className="kicker">Payments</p><h2 id="payment-readiness-title">Online payments</h2></div>
           <span className={`status-badge ${providerPaymentsEnabled && organization.payment_ready ? "status-completed" : "status-draft"}`}>{!providerPaymentsEnabled ? "Off" : organization.payment_ready ? "Ready" : "Setup required"}</span>
@@ -217,7 +239,7 @@ export function ContractorDashboardView() {
         )}
       </section>
 
-      <section className="contractor-grid">
+      <section className={openRequestsAvailable ? "contractor-grid contractor-grid--with-inbox" : "contractor-grid"}>
         {openRequestsAvailable ? <section className="section-card" id="requests">
           <div className="section-heading-row"><div><p className="kicker">Inbox</p><h2>Requests to review</h2></div><span className="section-count">{dashboard.available_requests.length}</span></div>
           {dashboard.available_requests.length === 0 ? (
@@ -240,30 +262,39 @@ export function ContractorDashboardView() {
         <section className="section-card" id="jobs">
           <div className="section-heading-row"><div><p className="kicker">Pipeline</p><h2>Active jobs</h2></div><span className="section-count">{dashboard.active_projects.length}</span></div>
           {dashboard.active_projects.length === 0 ? (
-            <CompactEmpty title="No active jobs" body="Homeowners invite you with a private link. After they approve your estimate, you can add the job here." />
+            <CompactEmpty
+              title="No active jobs"
+              body={
+                emailDeliveryAvailable
+                  ? "Homeowners invite you with a private link. After they approve your estimate, you can claim and manage the job here."
+                  : "Homeowners invite you with a private estimate link, where you can price, schedule, and update work directly."
+              }
+            />
           ) : (
             <div className="repair-list">
               {dashboard.active_projects.map((item) => (
                 <Link className="repair-row" href={`/contractor/projects/${item.project.id}`} key={item.project.id}>
-                  <span className="repair-marker" data-tone="active" /><span className="repair-copy"><strong>{item.project.title}</strong><small>{item.property.label} · {item.property.city}</small></span><span className={`status-badge status-${item.project.status}`}>{item.project.status.replaceAll("_", " ")}</span><span className="row-arrow">→</span>
+                  <span className="repair-copy"><strong>{item.project.title}</strong><small>{item.property.label}, {item.property.city}</small></span><span className={`status-badge status-${item.project.status}`}>{item.project.status.replaceAll("_", " ")}</span><span className="row-arrow">→</span>
                 </Link>
               ))}
             </div>
           )}
         </section>
 
-		{dashboard.project_history.length > 0 ? (
-		  <section className="section-card" id="history">
-		    <div className="section-heading-row"><div><p className="kicker">History</p><h2>Completed jobs</h2></div><span className="section-count">{dashboard.summary.completed_project_count}</span></div>
-		    <div className="repair-list">
-		      {dashboard.project_history.map((item) => (
-		        <Link className="repair-row" href={`/contractor/projects/${item.project.id}`} key={item.project.id}>
-		          <span className="repair-marker" data-tone="complete" /><span className="repair-copy"><strong>{item.project.title}</strong><small>{item.property.label} · {item.property.city}</small></span><span className={`status-badge status-${item.project.status}`}>{item.project.status.replaceAll("_", " ")}</span><span className="row-arrow">→</span>
-		        </Link>
-		      ))}
-		    </div>
-		  </section>
-		) : null}
+        <section className="section-card" id="history">
+          <div className="section-heading-row"><div><p className="kicker">History</p><h2>Completed jobs</h2></div><span className="section-count">{dashboard.summary.completed_project_count}</span></div>
+          {dashboard.project_history.length === 0 ? (
+            <CompactEmpty title="No completed jobs yet" body="Finished work and warranties remain documented here after homeowner acceptance." />
+          ) : (
+            <div className="repair-list">
+              {dashboard.project_history.map((item) => (
+                <Link className="repair-row" href={`/contractor/projects/${item.project.id}`} key={item.project.id}>
+                  <span className="repair-copy"><strong>{item.project.title}</strong><small>{item.property.label}, {item.property.city}</small></span><span className={`status-badge status-${item.project.status}`}>{item.project.status.replaceAll("_", " ")}</span><span className="row-arrow">→</span>
+                </Link>
+              ))}
+            </div>
+          )}
+        </section>
       </section>
     </SiteShell>
   );

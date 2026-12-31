@@ -223,100 +223,6 @@ func (s *PostgresStore) ListWorkRequests(ctx context.Context, homeownerUserID st
 	return out, nil
 }
 
-func (s *PostgresStore) GetHomeownerDashboard(ctx context.Context, homeownerUserID string) (domain.HomeownerDashboard, error) {
-	properties, err := s.ListProperties(ctx, homeownerUserID)
-	if err != nil {
-		return domain.HomeownerDashboard{}, err
-	}
-	workRequests, err := s.ListWorkRequests(ctx, homeownerUserID)
-	if err != nil {
-		return domain.HomeownerDashboard{}, err
-	}
-	projects, err := s.ListProjectsForHomeowner(ctx, homeownerUserID)
-	if err != nil {
-		return domain.HomeownerDashboard{}, err
-	}
-	activeProjects, projectHistory := partitionProjectWorkspace(projects)
-
-	summary := domain.DashboardSummary{
-		PropertyCount:           len(properties),
-		ScheduledVisitCount:     0,
-		ActiveProjectCount:      len(activeProjects),
-		CompletedProjectCount:   completedProjectCount(projectHistory),
-		OutstandingInvoiceCount: 0,
-		RequestsByStatus:        map[string]int{},
-		OpenRepairCount:         len(activeProjects),
-	}
-	for _, workRequest := range workRequests {
-		summary.RequestsByStatus[string(workRequest.Status)]++
-		switch workRequest.Status {
-		case domain.WorkRequestStatusQuoted:
-			summary.PendingApprovalCount++
-			summary.OpenRepairCount++
-		case domain.WorkRequestStatusDeclined, domain.WorkRequestStatusConverted:
-		default:
-			summary.OpenRepairCount++
-		}
-	}
-	now := time.Now().UTC()
-	for _, project := range activeProjects {
-		latest, ok, err := s.latestEstimateForProject(ctx, project.Project.ID)
-		if err != nil {
-			return domain.HomeownerDashboard{}, err
-		}
-		if ok && latest.Status == domain.EstimateStatusSent {
-			summary.PendingApprovalCount++
-		}
-		appointments, err := s.ListAppointmentsForProject(ctx, project.Project.ID)
-		if err != nil {
-			return domain.HomeownerDashboard{}, err
-		}
-		for _, appointment := range appointments {
-			switch appointment.Status {
-			case domain.AppointmentStatusProposed:
-				summary.PendingApprovalCount++
-			case domain.AppointmentStatusScheduled:
-				if appointment.EndsAt.Before(now) {
-					continue
-				}
-				summary.ScheduledVisitCount++
-			}
-		}
-		invoices, err := s.ListInvoicesForProject(ctx, project.Project.ID)
-		if err != nil {
-			return domain.HomeownerDashboard{}, err
-		}
-		for _, invoice := range invoices {
-			if invoice.OutstandingAmountCents > 0 {
-				summary.OutstandingInvoiceCount++
-			}
-		}
-		if project.Project.Status == domain.ProjectStatusCompletionReview {
-			summary.PendingApprovalCount++
-		}
-	}
-	for _, project := range projectHistory {
-		invoices, err := s.ListInvoicesForProject(ctx, project.Project.ID)
-		if err != nil {
-			return domain.HomeownerDashboard{}, err
-		}
-		for _, invoice := range invoices {
-			if invoice.OutstandingAmountCents > 0 {
-				summary.OutstandingInvoiceCount++
-			}
-		}
-	}
-
-	return domain.HomeownerDashboard{
-		HomeownerUserID: homeownerUserID,
-		Summary:         summary,
-		Properties:      properties,
-		WorkRequests:    workRequests,
-		ActiveProjects:  activeProjects,
-		ProjectHistory:  projectHistory,
-	}, nil
-}
-
 func (s *PostgresStore) CreateOrganization(ctx context.Context, input CreateOrganizationInput) (domain.Organization, error) {
 	if strings.TrimSpace(input.ContractorUserID) == "" || strings.TrimSpace(input.Name) == "" {
 		return domain.Organization{}, ErrInvalidInput
@@ -515,7 +421,11 @@ func (s *PostgresStore) ListProjectsForHomeowner(ctx context.Context, homeownerU
 		}
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	return s.enrichProjectList(ctx, out)
 }
 
 func (s *PostgresStore) ListProjectsForContractor(ctx context.Context, contractorUserID string) ([]domain.ProjectWorkspaceItem, error) {
@@ -537,7 +447,11 @@ func (s *PostgresStore) ListProjectsForContractor(ctx context.Context, contracto
 		}
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	return s.enrichProjectList(ctx, out)
 }
 
 func (s *PostgresStore) GetProjectDetailForHomeowner(ctx context.Context, homeownerUserID string, projectID string) (domain.ProjectDetail, error) {
@@ -550,6 +464,9 @@ func (s *PostgresStore) GetProjectDetailForHomeowner(ctx context.Context, homeow
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.ProjectDetail{}, ErrProjectNotFound
 		}
+		return domain.ProjectDetail{}, err
+	}
+	if err := s.enrichProjectContractor(ctx, &item); err != nil {
 		return domain.ProjectDetail{}, err
 	}
 	if item.WorkRequest != nil {
@@ -616,6 +533,9 @@ func (s *PostgresStore) GetProjectDetailForContractor(ctx context.Context, contr
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.ProjectDetail{}, ErrProjectNotFound
 		}
+		return domain.ProjectDetail{}, err
+	}
+	if err := s.enrichProjectContractor(ctx, &item); err != nil {
 		return domain.ProjectDetail{}, err
 	}
 	if item.WorkRequest != nil {

@@ -154,6 +154,7 @@ test("a repair goes from report to warranty without a contractor account", async
   await guest.page.getByRole("button", { name: "Propose visit" }).click();
   await expect(guest.page.getByText("Waiting for confirmation")).toBeVisible();
   await home.page.reload();
+  await home.page.getByRole("tab", { name: /Schedule/ }).click();
   await home.page.getByRole("button", { name: /Confirm|Approve visit/ }).first().click();
   await expect(home.page.locator(".status-pill", { hasText: "scheduled" }).first()).toBeVisible();
 
@@ -174,7 +175,9 @@ test("a repair goes from report to warranty without a contractor account", async
 
   await home.page.reload();
   await expectFits(home.page);
+  await home.page.getByRole("tab", { name: /Scope/ }).click();
   await home.page.getByRole("button", { name: "Approve added work" }).click();
+  await home.page.getByRole("tab", { name: /Overview/ }).click();
   await expect(home.page.getByText("$2,450.00")).toBeVisible();
 
   await guest.page.reload();
@@ -229,6 +232,7 @@ test("a contractor adds the job by email, bills it, and the homeowner records pa
     await expect(pro.page.getByRole("heading", { name: "Leaking tap is in your account" })).toBeVisible();
     await expectFits(pro.page);
     await pro.page.getByRole("link", { name: "Open the project" }).click();
+    await pro.page.getByRole("tab", { name: /Payments/ }).click();
 
     const bill = pro.page.locator("form").filter({ hasText: "Send scope-linked invoice" });
     await bill.getByPlaceholder("Invoice summary").fill("Tap repair");
@@ -239,10 +243,11 @@ test("a contractor adds the job by email, bills it, and the homeowner records pa
     await expectFits(pro.page);
 
     await home.page.reload();
+    await home.page.getByRole("tab", { name: /Payments/ }).click();
     await expect(home.page.getByText(/securely online/)).toHaveCount(0);
     await home.page.getByText("Record a payment made elsewhere").click();
     await home.page.getByRole("button", { name: "Record external payment" }).click();
-    await expect(home.page.getByText(/Recorded by homeowner · bank transfer/)).toBeVisible();
+    await expect(home.page.getByText(/Recorded by homeowner, bank transfer/)).toBeVisible();
 
     const stale = await person(browser, info.project);
     await stale.page.goto(link);
